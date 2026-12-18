@@ -1,0 +1,76 @@
+#yt-boardview-canvas {
+  position: absolute;
+  pointer-events: none;
+  z-index: 10;
+  display: none;
+}
+
+#yt-boardview-canvas.bv-active {
+  display: block;
+}
+
+.ytp-boardview-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: top;
+}
+
+.ytp-boardview-btn svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.9;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.ytp-boardview-btn:hover svg {
+  opacity: 1;
+}
+
+.ytp-boardview-btn.bv-on svg {
+  stroke: #3ea6ff;
+  opacity: 1;
+}
+
+.ytp-boardview-btn.bv-on::after {
+  content: "";
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 16px;
+  height: 2.5px;
+  border-radius: 2px;
+  background: #3ea6ff;
+}
+
+#yt-boardview-toast {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 65;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: rgba(15, 15, 15, 0.85);
+  color: #f1f1f1;
+  font-family: "YouTube Sans", "Roboto", Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(6px);
+}
+
+#yt-boardview-toast.bv-visible {
+  opacity: 1;
+  transform: translateY(0);
+}

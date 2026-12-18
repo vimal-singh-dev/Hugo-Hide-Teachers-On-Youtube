@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>BoardView</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <div>
+          <h1>BoardView</h1>
+          <p class="subtitle">Reveal the board behind the teacher</p>
+        </div>
+      </div>
+      <label class="switch" title="Enable/Disable BoardView (Alt+B)">
+        <input type="checkbox" id="toggleEnabled" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <div id="statusBar" class="status-bar">
+      <span class="status-dot"></span>
+      <span id="statusText">Checking YouTube tab...</span>
+    </div>
+
+    <section class="control-group">
+      <div class="control-header">
+        <label for="teacherOpacity">Teacher Visibility</label>
+        <span id="opacityValue" class="value-badge">0%</span>
+      </div>
+      <input type="range" id="teacherOpacity" min="0" max="100" step="5" value="0" />
+      <div class="presets">
+        <button type="button" class="preset-btn" data-opacity="0">Hide (0%)</button>
+        <button type="button" class="preset-btn" data-opacity="20">Ghost (20%)</button>
+        <button type="button" class="preset-btn" data-opacity="45">Faint (45%)</button>
+      </div>
+    </section>
+
+    <section class="control-group">
+      <div class="control-header">
+        <label for="maskExpansion">Edge Margin</label>
+        <span id="expansionValue" class="value-badge">6 px</span>
+      </div>
+      <input type="range" id="maskExpansion" min="0" max="20" step="1" value="6" />
+    </section>
+
+    <section class="control-group">
+      <div class="control-header">
+        <label for="boardUpdateSpeed">Board Refresh Speed</label>
+        <span id="speedValue" class="value-badge">35%</span>
+      </div>
+      <input type="range" id="boardUpdateSpeed" min="5" max="100" step="5" value="35" />
+    </section>
+
+    <label class="checkbox-row">
+      <input type="checkbox" id="autoSceneReset" checked />
+      <span>Auto-reset on camera cuts / slides</span>
+    </label>
+
+    <div class="actions">
+      <button type="button" id="resetBoardBtn" class="btn-secondary">Reset Board Memory (Alt+R)</button>
+    </div>
+
+    <footer class="footer">
+      <span>Shortcut: <code>Alt+B</code> toggle &middot; <code>Alt+R</code> reset</span>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
