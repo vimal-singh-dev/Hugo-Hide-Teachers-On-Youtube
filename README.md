@@ -24,8 +24,8 @@ All video processing and AI person segmentation run **100% locally in your brows
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView.git
-   cd Hide-Person-on-Youtube-BoardView
+   git clone https://github.com/vimal-singh-dev/Hugo-Hide-Teachers-On-Youtube.git
+   cd Hugo-Hide-Teachers-On-Youtube
    ```
    *(No `npm install` or build step is required—MediaPipe WASM and model assets are bundled in `lib/`.)*
 
@@ -33,7 +33,7 @@ All video processing and AI person segmentation run **100% locally in your brows
    - Open `chrome://extensions` in Chrome (or Edge / Brave).
    - Enable **Developer mode** (top-right toggle).
    - Click **Load unpacked**.
-   - Select the cloned `Hide-Person-on-Youtube-BoardView` folder.
+   - Select the cloned `Hugo-Hide-Teachers-On-Youtube` folder.
 
 3. **Use on YouTube:**
    - Open any lecture video on `https://www.youtube.com/*`.
@@ -71,7 +71,7 @@ All video processing and AI person segmentation run **100% locally in your brows
 This project is open source and welcomes contributions from developers!
 
 - **Found a bug or have a feature request?**
-  Open an issue on GitHub: [Issues](https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView/issues)
+  Open an issue on GitHub: [Issues](https://github.com/vimal-singh-dev/Hugo-Hide-Teachers-On-Youtube/issues)
   When reporting a bug, please include:
   - Chrome version & OS
   - YouTube video URL (or type of stream)
