@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "BoardView — Hide Teacher on YouTube",
+  "name": "Hugo — Hide Teacher on YouTube",
   "version": "1.0.0",
   "description": "Hides or ghosts the lecturer in YouTube videos so you can clearly see the whiteboard or screen behind them.",
   "permissions": ["storage"],
@@ -12,7 +12,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "BoardView — Hide Teacher",
+    "default_title": "Hugo — Hide Teacher",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

@@ -93,7 +93,7 @@
     boardInitialized = false;
     forceResetNextFrame = true;
     prevSceneData = null;
-    if (notify) showToast("BoardView: Board memory reset");
+    if (notify) showToast("Hugo: Board memory reset");
     if (settings.enabled && videoEl?.paused) {
       renderCurrentFrame(false);
     }
@@ -342,7 +342,7 @@
       segReady = true;
       if (settings.enabled) {
         setStatus("ACTIVE", "Running (WebGL2)");
-        showToast("BoardView: AI ready");
+        showToast("Hugo: AI ready");
       }
     } else if (data.type === "SEGMENTER_ERROR") {
       segInFlight = false;
@@ -469,8 +469,8 @@
     const btn = document.createElement("button");
     btn.className = "ytp-button ytp-boardview-btn";
     btn.type = "button";
-    btn.title = "BoardView: Hide/Ghost Teacher (Alt+B)";
-    btn.setAttribute("aria-label", "Toggle BoardView");
+    btn.title = "Hugo: Hide/Ghost Teacher (Alt+B)";
+    btn.setAttribute("aria-label", "Toggle Hugo");
 
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
@@ -560,8 +560,8 @@
       setStatus(segReady ? "ACTIVE" : "LOADING", segReady ? "Running (WebGL2)" : "Loading AI model...");
       showToast(
         settings.teacherOpacity === 0
-          ? "BoardView: Teacher hidden"
-          : `BoardView: Ghost mode (${settings.teacherOpacity}%)`
+          ? "Hugo: Teacher hidden"
+          : `Hugo: Ghost mode (${settings.teacherOpacity}%)`
       );
       renderCurrentFrame(true);
       scheduleNextFrame();
@@ -682,7 +682,7 @@
           videoEl.crossOrigin = "anonymous";
         }
         setStatus("CORS_BLOCKED", "Video stream blocks pixel access (DRM/CORS).");
-        showToast("BoardView: Stream blocks pixel access", 3500);
+        showToast("Hugo: Stream blocks pixel access", 3500);
         chrome.storage.local.set({ enabled: false });
       }
       return;

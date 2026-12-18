@@ -31,7 +31,7 @@ async function initSegmenter() {
     try {
       segmenter = await createSegmenter(vision, modelPath, "GPU");
     } catch (gpuErr) {
-      console.warn("[BoardView Segmenter] GPU delegate unavailable, falling back to CPU:", gpuErr);
+      console.warn("[Hugo Segmenter] GPU delegate unavailable, falling back to CPU:", gpuErr);
       segmenter = await createSegmenter(vision, modelPath, "CPU");
     }
 
@@ -45,7 +45,7 @@ async function initSegmenter() {
     return segmenter;
   })().catch((err) => {
     initPromise = null;
-    console.error("[BoardView Segmenter] Initialization failed:", err);
+    console.error("[Hugo Segmenter] Initialization failed:", err);
     window.parent.postMessage(
       { type: "SEGMENTER_ERROR", message: err?.message || String(err) },
       ALLOWED_ORIGIN

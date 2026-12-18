@@ -46,7 +46,7 @@ async function queryActiveTabStatus() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab || !tab.url || !tab.url.startsWith("https://www.youtube.com/")) {
-      setStatusUI("IDLE", "Open a YouTube video to use BoardView");
+      setStatusUI("IDLE", "Open a YouTube video to use Hugo");
       return;
     }
     chrome.tabs.sendMessage(tab.id, { type: "GET_STATUS" }, (res) => {

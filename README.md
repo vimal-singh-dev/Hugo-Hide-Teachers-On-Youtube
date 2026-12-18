@@ -1,4 +1,4 @@
-# BoardView — Hide Teacher on YouTube
+# Hugo — Hide Teacher on YouTube
 
 An open-source Chrome Extension (Manifest V3) that hides or ghosts the lecturer in YouTube lecture videos so you can clearly see the whiteboard, blackboard, or slides behind them.
 
@@ -15,7 +15,7 @@ All video processing and AI person segmentation run **100% locally in your brows
 - **Auto-Reset on Scene Cuts:** Automatically resets board memory on camera cuts or slide transitions.
 - **YouTube Player Integration:** Adds a toggle button directly to the YouTube player controls.
 - **Keyboard Shortcuts:**
-  - `Alt + B` — Toggle BoardView on/off
+  - `Alt + B` — Toggle Hugo on/off
   - `Alt + R` — Reset board memory
 
 ---
@@ -37,7 +37,7 @@ All video processing and AI person segmentation run **100% locally in your brows
 
 3. **Use on YouTube:**
    - Open any lecture video on `https://www.youtube.com/*`.
-   - Click the **BoardView** icon in the Chrome toolbar (or press `Alt + B`, or click the BoardView button in the YouTube player controls) to enable it.
+   - Click the **Hugo** icon in the Chrome toolbar (or press `Alt + B`, or click the Hugo button in the YouTube player controls) to enable it.
    - Adjust **Teacher Visibility**, **Edge Margin**, and **Board Refresh Speed** from the popup.
 
 ---
