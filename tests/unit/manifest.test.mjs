@@ -34,17 +34,37 @@ function assertPathOrGlobExists(relPattern) {
   assert.ok(stat.isFile() && stat.size > 0, `Manifest file is empty or not a file: ${relPattern}`);
 }
 
-test("manifest.json is valid MV3 with minimal permissions and required metadata", () => {
+function readPngDimensions(relPath) {
+  const absPath = path.join(ROOT_DIR, relPath);
+  const buf = fs.readFileSync(absPath);
+  assert.ok(buf.length >= 24, `PNG too small: ${relPath}`);
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.ok(buf.subarray(0, 8).equals(sig), `Invalid PNG signature: ${relPath}`);
+  assert.equal(buf.subarray(12, 16).toString("ascii"), "IHDR", `Missing IHDR chunk: ${relPath}`);
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+test("manifest.json is valid MV3 1.1.0 with publish-ready metadata and minimal permissions", () => {
   const manifest = loadManifest();
 
   assert.equal(manifest.manifest_version, 3);
   assert.equal(typeof manifest.name, "string");
   assert.ok(manifest.name.length > 0 && manifest.name.length <= 75);
-  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
-  assert.ok(["1.0.0", "1.1.0"].includes(manifest.version) || /^\d+\.\d+\.\d+$/.test(manifest.version));
+  assert.equal(manifest.version, "1.1.0");
+  assert.equal(manifest.minimum_chrome_version, "110");
+  assert.equal(
+    manifest.homepage_url,
+    "https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView"
+  );
 
   assert.equal(typeof manifest.description, "string");
-  assert.ok(manifest.description.length > 0 && manifest.description.length <= 132);
+  assert.ok(
+    manifest.description.length > 0 && manifest.description.length <= 132,
+    `Description length ${manifest.description.length} must be 1..132`
+  );
 
   assert.deepEqual(manifest.permissions, ["storage"]);
   assert.ok(Array.isArray(manifest.host_permissions));
@@ -56,13 +76,20 @@ test("manifest.json is valid MV3 with minimal permissions and required metadata"
   assert.ok(csp.includes("'wasm-unsafe-eval'"));
 });
 
-test("all icons, action popup, content_scripts, and web_accessible_resources exist on disk", () => {
+test("all icons have exact PNG IHDR dimensions and all scripts, resources, and store docs exist", () => {
   const manifest = loadManifest();
 
   assert.ok(manifest.icons && typeof manifest.icons === "object");
   for (const size of ["16", "48", "128"]) {
     assert.ok(manifest.icons[size], `Missing icons[${size}]`);
     assertPathOrGlobExists(manifest.icons[size]);
+    const dims = readPngDimensions(manifest.icons[size]);
+    const expected = Number(size);
+    assert.deepEqual(
+      dims,
+      { width: expected, height: expected },
+      `Icon ${manifest.icons[size]} must be ${expected}x${expected}`
+    );
   }
 
   assert.ok(manifest.action && typeof manifest.action === "object");
@@ -74,6 +101,11 @@ test("all icons, action popup, content_scripts, and web_accessible_resources exi
   }
 
   assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length >= 1);
+  assert.deepEqual(manifest.content_scripts[0].js, [
+    "shared/mask-utils.js",
+    "shared/lecture-utils.js",
+    "content.js",
+  ]);
   for (const cs of manifest.content_scripts) {
     assert.ok(Array.isArray(cs.matches) && cs.matches.includes("https://www.youtube.com/*"));
     for (const jsPath of cs.js || []) {
@@ -90,4 +122,7 @@ test("all icons, action popup, content_scripts, and web_accessible_resources exi
       assertPathOrGlobExists(resPath);
     }
   }
+
+  assertPathOrGlobExists("PRIVACY.md");
+  assertPathOrGlobExists("STORE_LISTING.md");
 });

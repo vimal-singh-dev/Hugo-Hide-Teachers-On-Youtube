@@ -7,4 +7,5 @@ dist/
 node_modules/
 tests/artifacts/
 *.zip
-
+__pycache__/
+*.pyc

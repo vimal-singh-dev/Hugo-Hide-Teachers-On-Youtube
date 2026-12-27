@@ -1,8 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Hugo — Hide Teacher on YouTube",
-  "version": "1.0.0",
-  "description": "Hides or ghosts the lecturer in YouTube videos so you can clearly see the whiteboard or screen behind them.",
+  "version": "1.1.0",
+  "minimum_chrome_version": "110",
+  "author": "vimal-singh-dev",
+  "homepage_url": "https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView",
+  "description": "Hide or ghost the lecturer on YouTube to see the board clearly, with clean snapshots, zoom/pan, and timestamped lecture notes.",
   "permissions": ["storage"],
   "host_permissions": ["https://www.youtube.com/*"],
   "icons": {

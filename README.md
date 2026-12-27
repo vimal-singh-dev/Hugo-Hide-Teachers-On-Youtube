@@ -1,22 +1,37 @@
 # Hugo — Hide Teacher on YouTube
 
-An open-source Chrome Extension (Manifest V3) that hides or ghosts the lecturer in YouTube lecture videos so you can clearly see the whiteboard, blackboard, or slides behind them.
+An open-source Chrome Extension (Manifest V3) that hides or ghosts the lecturer in YouTube lecture videos so you can clearly read the whiteboard, chalkboard, or slides behind them—plus built-in student tools for clean board snapshots, zoom/pan, quick peek, and timestamped lecture notes.
 
-All video processing and AI person segmentation run **100% locally in your browser** using MediaPipe Selfie Segmentation (WebAssembly) and WebGL2—no video frames or data ever leave your machine.
+All AI person segmentation and WebGL2 compositing run **100% locally in your browser** using bundled MediaPipe Selfie Segmentation (WebAssembly) and WebGL2. No video frames, notes, or data ever leave your machine.
 
 ---
 
 ## Features
 
-- **Hide or Ghost Mode:** Set teacher visibility from `0%` (completely hidden) to `100%`, with quick presets (`Hide 0%`, `Ghost 20%`, `Faint 45%`).
-- **Live Background Reconstruction:** Uses a WebGL2 temporal clean-board buffer to continuously fill in the area behind the lecturer as they move.
-- **Edge Margin (`0–20 px`):** Adjust mask dilation and feathering around the person silhouette.
-- **Board Refresh Speed (`5–100%`):** Control how quickly newly revealed board content updates.
-- **Auto-Reset on Scene Cuts:** Automatically resets board memory on camera cuts or slide transitions.
-- **YouTube Player Integration:** Adds a toggle button directly to the YouTube player controls.
-- **Keyboard Shortcuts:**
-  - `Alt + B` — Toggle Hugo on/off
-  - `Alt + R` — Reset board memory
+### Board Reveal & Performance (`v1.1.0`)
+- **Zero-Artifact Full Hide (`0%`) & Ghost Mode (`1%–100%`):** Completely hides the presenter with multi-channel `RGB8` mask packing (`m_dilated`, `m_soft`, `m_wide`), frame-paired clean-board updates, cast-shadow suppression, and multi-scale GPU inpainting for stationary frames.
+- **Fast & Memory-Bounded:** Separable `O(W*H)` monotonic-deque dilation and box blur with zero per-frame buffer allocations, adaptive segmentation throttling, paused-frame GPU upload skipping, and full WebGL2 + MediaPipe lifecycle teardown when idle or off video routes.
+- **Edge Margin (`0–20 px`) & Board Refresh Speed (`5–100%`):** Fine-tune mask coverage and how quickly newly written board content appears.
+- **Auto-Reset on Scene Cuts:** Automatically detects camera cuts or slide transitions and resets board memory.
+
+### Student Lecture Tools
+- **Clean Board Snapshot (`Alt+S` / Player Camera Button / Popup):** Captures and saves (or copies to clipboard) a full-resolution PNG of the unobstructed board—always forcing Full Hide (`0%`) and `1.0x` framing regardless of current Ghost/Zoom state.
+- **Board Zoom & Pan (`1.0x–3.0x`, `Alt+0` reset):** Zoom in via popup buttons or `Shift + Mouse Wheel` and drag to pan (`> 5px` drag threshold preserves YouTube's click-to-play/pause and double-click fullscreen).
+- **Quick Teacher Peek (`Alt+P`):** Instantly reveal the presenter to watch hand gestures without wiping clean-board memory.
+- **Timestamped Lecture Notes & Bookmarks (`Alt+M` / Popup `Notes` tab):** Add notes or quick bookmarks tied to exact video timestamps, click any item to seek directly to that moment, and export/copy clean Markdown (`.md`) study notes.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt + B` | Toggle Hugo on/off |
+| `Alt + R` | Reset board memory |
+| `Alt + S` | Save clean board PNG snapshot |
+| `Alt + P` | Quick Peek teacher toggle |
+| `Alt + 0` | Reset board zoom (`1.0x`) |
+| `Alt + M` | Save quick timestamped bookmark |
 
 ---
 
@@ -24,67 +39,70 @@ All video processing and AI person segmentation run **100% locally in your brows
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/vimal-singh-dev/Hugo-Hide-Teachers-On-Youtube.git
-   cd Hugo-Hide-Teachers-On-Youtube
+   git clone https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView.git
+   cd Hide-Person-on-Youtube-BoardView
    ```
-   *(No `npm install` or build step is required—MediaPipe WASM and model assets are bundled in `lib/`.)*
+   *(No `npm install` is required—MediaPipe WASM and model assets are bundled in `lib/`.)*
 
-2. **Load the extension in Chrome:**
+2. **Load unpacked in Chrome:**
    - Open `chrome://extensions` in Chrome (or Edge / Brave).
    - Enable **Developer mode** (top-right toggle).
-   - Click **Load unpacked**.
-   - Select the cloned `Hugo-Hide-Teachers-On-Youtube` folder.
+   - Click **Load unpacked** and select the cloned folder.
 
 3. **Use on YouTube:**
-   - Open any lecture video on `https://www.youtube.com/*`.
-   - Click the **Hugo** icon in the Chrome toolbar (or press `Alt + B`, or click the Hugo button in the YouTube player controls) to enable it.
-   - Adjust **Teacher Visibility**, **Edge Margin**, and **Board Refresh Speed** from the popup.
+   - Open any lecture on `https://www.youtube.com/watch?v=...`, `/live/...`, or `/shorts/...`.
+   - Click the **Hugo** icon in the toolbar (or press `Alt + B`, or click the board icon in the YouTube player bar).
+
+---
+
+## Packaging & Automated Tests
+
+Requires **Node.js 20+** (for unit tests and packaging) and **Python 3.11+** with `pillow`, `numpy`, and `websocket-client` (for the real-Chrome E2E suite).
+
+- **Build & verify Chrome Web Store `.zip` package** (`dist/hugo-extension-v1.1.0.zip`):
+  ```bash
+  node scripts/package.mjs --verify
+  ```
+- **Run Node unit & manifest tests:**
+  ```bash
+  node --test tests/unit/*.test.mjs
+  ```
+- **Run headless Chrome WebGL2 + MediaPipe E2E suite:**
+  ```bash
+  python tests/e2e/run_e2e.py
+  ```
 
 ---
 
 ## Known Limitations
 
-- **DRM / CORS-restricted streams:** Some YouTube streams block canvas pixel access (`Stream blocks pixel access`), which prevents WebGL2 from reading video frames.
-- **Static camera assumption:** Board reconstruction works best on fixed-camera lecture recordings where the board stays in place while the presenter moves.
+- **DRM / CORS-restricted streams:** Some protected YouTube streams block canvas pixel access (`Stream blocks pixel access`), preventing WebGL2 frame reads.
+- **Static camera assumption:** Temporal board reconstruction works best on fixed-camera whiteboard/slide lectures.
 
 ---
 
 ## Project Structure
 
 ```text
-├── manifest.json          # Chrome Extension Manifest V3 configuration
-├── content.js             # YouTube DOM integration, WebGL2 board compositor, shortcuts
-├── content.css            # Overlay canvas, player button, and toast styles
-├── segmenter.html         # Sandboxed extension iframe host for MediaPipe
-├── segmenter.js           # MediaPipe ImageSegmenter initialization & frame worker
-├── popup.html / .js / .css# Extension popup UI and settings sync
-├── icons/                 # Extension icons (16, 48, 128 px)
-└── lib/
-    ├── mediapipe/         # Bundled @mediapipe/tasks-vision & WASM runtime
-    └── models/            # Bundled selfie_segmenter.tflite model
+├── manifest.json            # Chrome Extension Manifest V3 configuration
+├── content.js / .css        # YouTube player integration, WebGL2 shaders, zoom/pan, shortcuts
+├── segmenter.html / .js     # Sandboxed iframe running MediaPipe ImageSegmenter
+├── popup.html / .js / .css  # Tabbed Controls & Notes popup UI
+├── shared/
+│   ├── mask-utils.js        # O(W*H) separable dilation, blur, RGB8 mask packing
+│   └── lecture-utils.js     # URL parsing, bounded note CRUD, Markdown export, zoom/pan math
+├── icons/                   # Extension icons (16, 48, 128 px)
+├── lib/                     # Bundled MediaPipe Tasks Vision WASM & selfie_segmenter.tflite
+├── scripts/package.mjs      # Zero-dependency PKZIP builder & verifier
+├── tests/                   # Unit & real-Chrome E2E pixel/perf tests
+├── PRIVACY.md               # Chrome Web Store privacy policy
+└── STORE_LISTING.md         # Chrome Web Store submission metadata
 ```
 
 ---
 
-## Contributing & Raising Issues
+## Contributing & Issues
 
-This project is open source and welcomes contributions from developers!
-
-- **Found a bug or have a feature request?**
-  Open an issue on GitHub: [Issues](https://github.com/vimal-singh-dev/Hugo-Hide-Teachers-On-Youtube/issues)
-  When reporting a bug, please include:
-  - Chrome version & OS
-  - YouTube video URL (or type of stream)
-  - Any console errors from DevTools (both the YouTube page and the `segmenter.html` iframe)
-
-- **Submitting a Pull Request:**
-  1. Fork the repository.
-  2. Create a feature branch (`git checkout -b fix/my-change`).
-  3. Test your changes by reloading the unpacked extension in `chrome://extensions`.
-  4. Commit your changes and open a Pull Request.
-
----
-
-## License
-
-Licensed under the [MIT License](LICENSE).
+- **Bug reports & feature requests:** [GitHub Issues](https://github.com/vimal-singh-dev/Hide-Person-on-Youtube-BoardView/issues)
+- **Privacy Policy:** See [PRIVACY.md](PRIVACY.md)
+- **License:** [MIT License](LICENSE)
