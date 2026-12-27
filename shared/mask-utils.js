@@ -207,6 +207,18 @@
       width,
       Boolean(opts.isFullHide)
     );
+    const effectiveWideR =
+      Number.isFinite(opts.wideRadius) && opts.wideRadius >= radii.dilateR
+        ? Math.floor(opts.wideRadius)
+        : radii.wideR;
+    const wideMinConf =
+      Number.isFinite(opts.wideMinConf) && opts.wideMinConf > 0
+        ? Math.min(255, Math.floor(opts.wideMinConf))
+        : 0;
+    const dilateMinConf =
+      Number.isFinite(opts.dilateMinConf) && opts.dilateMinConf > 0
+        ? Math.min(255, Math.floor(opts.dilateMinConf))
+        : 0;
 
     const len = width * height;
     const sc = scratch || {};
@@ -217,6 +229,8 @@
       !sc.dilated ||
       !sc.soft ||
       !sc.wide ||
+      !sc.dilateSeed ||
+      !sc.wideSeed ||
       !sc.rgb
     ) {
       sc.width = width;
@@ -224,15 +238,36 @@
       sc.dilated = new Uint8Array(len);
       sc.soft = new Uint8Array(len);
       sc.wide = new Uint8Array(len);
+      sc.dilateSeed = new Uint8Array(len);
+      sc.wideSeed = new Uint8Array(len);
       sc.rgb = new Uint8Array(len * 3);
       sc.work = ensureSeparableScratch(sc.work, width, height);
     } else {
       sc.work = ensureSeparableScratch(sc.work, width, height);
     }
 
-    dilateMaskSeparable(rawMask, sc.dilated, width, height, radii.dilateR, sc.work);
+    if (dilateMinConf > 0) {
+      const dSeed = sc.dilateSeed;
+      for (let i = 0; i < len; i++) {
+        const v = rawMask[i];
+        dSeed[i] = v >= dilateMinConf ? v : 0;
+      }
+      dilateMaskSeparable(dSeed, sc.dilated, width, height, radii.dilateR, sc.work);
+    } else {
+      dilateMaskSeparable(rawMask, sc.dilated, width, height, radii.dilateR, sc.work);
+    }
     boxBlurSeparable(sc.dilated, sc.soft, width, height, radii.blurR, sc.work);
-    dilateMaskSeparable(rawMask, sc.wide, width, height, radii.wideR, sc.work);
+
+    if (wideMinConf > 0) {
+      const seed = sc.wideSeed;
+      for (let i = 0; i < len; i++) {
+        const v = rawMask[i];
+        seed[i] = v >= wideMinConf ? v : 0;
+      }
+      dilateMaskSeparable(seed, sc.wide, width, height, effectiveWideR, sc.work);
+    } else {
+      dilateMaskSeparable(rawMask, sc.wide, width, height, effectiveWideR, sc.work);
+    }
 
     const dilated = sc.dilated;
     const soft = sc.soft;
@@ -240,16 +275,22 @@
     const rgb = sc.rgb;
 
     for (let i = 0, j = 0; i < len; i++, j += 3) {
-      rgb[j] = dilated[i];
+      const d = dilated[i];
+      const w = wide[i];
+      rgb[j] = d;
       rgb[j + 1] = soft[i];
-      rgb[j + 2] = wide[i];
+      rgb[j + 2] = w < d ? d : w;
     }
 
     return {
       rgb,
       width,
       height,
-      radii,
+      radii: {
+        dilateR: radii.dilateR,
+        wideR: effectiveWideR,
+        blurR: radii.blurR,
+      },
     };
   }
 

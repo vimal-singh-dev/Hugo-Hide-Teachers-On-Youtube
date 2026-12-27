@@ -350,6 +350,10 @@ def compose_frame(
     meta = {
         "frame": frame_idx,
         "t": round(t_sec, 4),
+        "left_x": left_x,
+        "top_y": top_y,
+        "sh_left": sh_left,
+        "sh_top": sh_top,
         "person_box": [max(0, left_x), max(0, top_y), min(WIDTH, left_x + sprite.width), HEIGHT],
         "shadow_box": [
             max(0, sh_left),
@@ -500,11 +504,19 @@ def mux_vp8_webm(chunks: list[dict], width: int, height: int, duration_ms: float
     return ebml_header + segment_elem
 
 
-def encode_frames_with_chrome_vp8(frames_rgb_bytes: list[bytes]) -> list[dict]:
-    """Use headless Chrome WebCodecs VideoEncoder (VP8) to encode deterministic frames."""
+def encode_frames_with_chrome_vp8(
+    frames_rgb_bytes: list[bytes], clean_board_rgba: bytes
+) -> tuple[list[dict], bytes]:
+    """
+    Use headless Chrome WebCodecs VideoEncoder (VP8) to encode deterministic frames,
+    and decode the clean whiteboard frame via VideoDecoder so clean_board.png matches
+    the exact VP8-decoded color space.
+    """
     encoded_chunks: list[dict] = []
+    decoded_clean_rgba: list[bytes] = []
     done_event = threading.Event()
     frame_map = {i: frames_rgb_bytes[i] for i in range(len(frames_rgb_bytes))}
+    frame_map[-1] = clean_board_rgba
 
     html_page = f"""<!doctype html>
 <html><body>
@@ -552,10 +564,60 @@ window.runEncode = async function(totalFrames, w, h, fps, keyEvery) {{
   await enc.flush();
   enc.close();
   if (encError) throw new Error(encError);
+
+  // Encode + decode the clean whiteboard frame via VP8 round-trip
+  let cleanChunkBytes = null;
+  const cleanEnc = new VideoEncoder({{
+    output: (chunk) => {{
+      const buf = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(buf);
+      cleanChunkBytes = buf;
+    }},
+    error: (e) => {{ encError = String(e); }}
+  }});
+  cleanEnc.configure({{ codec: 'vp8', width: w, height: h, bitrate: 1800000, framerate: fps }});
+  const cleanAb = await (await fetch('/frame/-1')).arrayBuffer();
+  const cleanVf = new VideoFrame(cleanAb, {{
+    format: 'RGBA', codedWidth: w, codedHeight: h, timestamp: 0, duration: Math.round(1000000 / fps)
+  }});
+  cleanEnc.encode(cleanVf, {{ keyFrame: true }});
+  cleanVf.close();
+  await cleanEnc.flush();
+  cleanEnc.close();
+  if (encError) throw new Error(encError);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  let decodedDone = null;
+  const decPromise = new Promise((resolve) => {{ decodedDone = resolve; }});
+  const dec = new VideoDecoder({{
+    output: (vf) => {{
+      ctx.drawImage(vf, 0, 0, w, h);
+      vf.close();
+      decodedDone();
+    }},
+    error: (e) => {{ encError = String(e); decodedDone(); }}
+  }});
+  dec.configure({{ codec: 'vp8', codedWidth: w, codedHeight: h }});
+  dec.decode(new EncodedVideoChunk({{ type: 'key', timestamp: 0, data: cleanChunkBytes }}));
+  await dec.flush();
+  await decPromise;
+  dec.close();
+  if (encError) throw new Error(encError);
+
+  const imgData = ctx.getImageData(0, 0, w, h).data;
+  let cleanBin = '';
+  const step2 = 0x8000;
+  for (let i = 0; i < imgData.length; i += step2) {{
+    cleanBin += String.fromCharCode(...imgData.subarray(i, i + step2));
+  }}
+
   await fetch('/upload', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify(chunks)
+    body: JSON.stringify({{ chunks, clean_rgba_b64: btoa(cleanBin) }})
   }});
   return chunks.length;
 }};
@@ -588,7 +650,7 @@ window.runEncode = async function(totalFrames, w, h, fps, keyEvery) {{
             if self.path == "/upload":
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                for item in payload:
+                for item in payload["chunks"]:
                     encoded_chunks.append(
                         {
                             "timestamp_ms": item["timestamp_ms"],
@@ -596,6 +658,7 @@ window.runEncode = async function(totalFrames, w, h, fps, keyEvery) {{
                             "data": base64.b64decode(item["b64"]),
                         }
                     )
+                decoded_clean_rgba.append(base64.b64decode(payload["clean_rgba_b64"]))
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"ok")
@@ -675,16 +738,21 @@ window.runEncode = async function(totalFrames, w, h, fps, keyEvery) {{
         srv.shutdown()
         shutil.rmtree(ud, ignore_errors=True)
 
-    return encoded_chunks
+    return encoded_chunks, decoded_clean_rgba[0]
 
 
 def generate_all(output_dir: Path = ARTIFACTS_DIR) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     board = render_clean_whiteboard()
-    clean_board_path = output_dir / "clean_board.png"
-    board.save(clean_board_path)
+    board_raw_path = output_dir / "clean_board_raw.png"
+    board.save(board_raw_path)
 
     sprite, shadow = build_lecturer_sprite(scale=2)
+    sprite_alpha_path = output_dir / "sprite_alpha.png"
+    shadow_alpha_path = output_dir / "shadow_alpha.png"
+    sprite.split()[3].save(sprite_alpha_path)
+    shadow.split()[3].save(shadow_alpha_path)
+
     rng = np.random.default_rng(42)
 
     frames_rgba_bytes: list[bytes] = []
@@ -694,8 +762,13 @@ def generate_all(output_dir: Path = ARTIFACTS_DIR) -> dict:
         frames_rgba_bytes.append(img.convert("RGBA").tobytes())
         frames_meta.append(meta)
 
-    chunks = encode_frames_with_chrome_vp8(frames_rgba_bytes)
+    chunks, clean_vp8_rgba = encode_frames_with_chrome_vp8(
+        frames_rgba_bytes, board.convert("RGBA").tobytes()
+    )
     assert len(chunks) == NUM_FRAMES, f"Expected {NUM_FRAMES} encoded chunks, got {len(chunks)}"
+
+    clean_board_path = output_dir / "clean_board.png"
+    Image.frombytes("RGBA", (WIDTH, HEIGHT), clean_vp8_rgba).convert("RGB").save(clean_board_path)
 
     webm_bytes = mux_vp8_webm(chunks, WIDTH, HEIGHT, DURATION_SEC * 1000.0)
     webm_path = output_dir / "lecture_fixture.webm"
@@ -709,6 +782,8 @@ def generate_all(output_dir: Path = ARTIFACTS_DIR) -> dict:
         "num_frames": NUM_FRAMES,
         "webm_path": str(webm_path),
         "clean_board_path": str(clean_board_path),
+        "sprite_alpha_path": str(sprite_alpha_path),
+        "shadow_alpha_path": str(shadow_alpha_path),
         "frames": frames_meta,
     }
     meta_path = output_dir / "lecture_fixture.json"

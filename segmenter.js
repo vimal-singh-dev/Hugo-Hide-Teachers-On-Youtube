@@ -5,6 +5,7 @@ const ALLOWED_ORIGIN = "https://www.youtube.com";
 let segmenter = null;
 let personIsInverted = false;
 let initPromise = null;
+let disposed = false;
 
 function createSegmenter(vision, modelPath, delegate) {
   return ImageSegmenter.createFromOptions(vision, {
@@ -22,19 +23,31 @@ async function initSegmenter() {
   if (segmenter) return segmenter;
   if (initPromise) return initPromise;
 
+  disposed = false;
   initPromise = (async () => {
     const wasmPath = chrome.runtime.getURL("lib/mediapipe/wasm");
     const modelPath = chrome.runtime.getURL("lib/models/selfie_segmenter.tflite");
 
     const vision = await FilesetResolver.forVisionTasks(wasmPath);
+    if (disposed) return null;
 
+    let created = null;
     try {
-      segmenter = await createSegmenter(vision, modelPath, "GPU");
+      created = await createSegmenter(vision, modelPath, "GPU");
     } catch (gpuErr) {
       console.warn("[Hugo Segmenter] GPU delegate unavailable, falling back to CPU:", gpuErr);
-      segmenter = await createSegmenter(vision, modelPath, "CPU");
+      created = await createSegmenter(vision, modelPath, "CPU");
     }
 
+    if (disposed) {
+      try {
+        created?.close?.();
+      } catch (_) {}
+      return null;
+    }
+
+    segmenter = created;
+    personIsInverted = false;
     const labels = typeof segmenter.getLabels === "function" ? segmenter.getLabels() : [];
     // MediaPipe selfie_segmenter outputs background confidence at index 0 in some builds.
     if (labels.length > 0 && labels[0].toLowerCase().includes("background")) {
@@ -45,15 +58,30 @@ async function initSegmenter() {
     return segmenter;
   })().catch((err) => {
     initPromise = null;
-    console.error("[Hugo Segmenter] Initialization failed:", err);
-    window.parent.postMessage(
-      { type: "SEGMENTER_ERROR", message: err?.message || String(err) },
-      ALLOWED_ORIGIN
-    );
+    segmenter = null;
+    if (!disposed) {
+      console.error("[Hugo Segmenter] Initialization failed:", err);
+      window.parent.postMessage(
+        { type: "SEGMENTER_ERROR", message: err?.message || String(err) },
+        ALLOWED_ORIGIN
+      );
+    }
     throw err;
   });
 
   return initPromise;
+}
+
+function disposeSegmenter() {
+  disposed = true;
+  if (segmenter) {
+    try {
+      segmenter.close?.();
+    } catch (_) {}
+    segmenter = null;
+  }
+  initPromise = null;
+  personIsInverted = false;
 }
 
 // Start loading immediately when iframe mounts.
@@ -62,13 +90,27 @@ initSegmenter().catch(() => {});
 window.addEventListener("message", async (event) => {
   if (event.origin !== ALLOWED_ORIGIN) return;
   const data = event.data;
-  if (!data || data.type !== "SEGMENT_FRAME") return;
+  if (!data || typeof data.type !== "string") return;
+
+  if (data.type === "DISPOSE") {
+    disposeSegmenter();
+    return;
+  }
+
+  if (data.type !== "SEGMENT_FRAME") return;
 
   const { id, bitmap } = data;
   if (!bitmap) return;
 
   try {
     const seg = await initSegmenter();
+    if (!seg || disposed) {
+      try {
+        bitmap.close();
+      } catch (_) {}
+      return;
+    }
+
     const result = seg.segment(bitmap);
     const width = bitmap.width;
     const height = bitmap.height;
@@ -101,7 +143,7 @@ window.addEventListener("message", async (event) => {
 
     result.close?.();
 
-    event.source.postMessage(
+    event.source?.postMessage(
       { type: "MASK_RESULT", id, width, height, mask: out },
       ALLOWED_ORIGIN,
       [out.buffer]
@@ -111,7 +153,7 @@ window.addEventListener("message", async (event) => {
       bitmap.close();
     } catch (_) {}
     event.source?.postMessage(
-      { type: "SEGMENTER_ERROR", message: err?.message || String(err) },
+      { type: "SEGMENTER_ERROR", id, message: err?.message || String(err) },
       ALLOWED_ORIGIN
     );
   }

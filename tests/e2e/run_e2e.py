@@ -33,6 +33,10 @@ ARTIFACTS_DIR = REPO_ROOT / "tests" / "artifacts"
 FIXTURE_WEBM = ARTIFACTS_DIR / "lecture_fixture.webm"
 FIXTURE_META = ARTIFACTS_DIR / "lecture_fixture.json"
 CLEAN_BOARD_PNG = ARTIFACTS_DIR / "clean_board.png"
+SPRITE_ALPHA_PNG = ARTIFACTS_DIR / "sprite_alpha.png"
+SHADOW_ALPHA_PNG = ARTIFACTS_DIR / "shadow_alpha.png"
+TOAST_GUARD_Y = 60  # Top toast (#yt-boardview-toast) occupies y < 56; lecturer & shadow sit at y >= 68
+TRAY_GUARD_Y = 322  # Excludes .ytp-chrome-bottom (y=324..360, incl. .ytp-boardview-btn) & whiteboard tray
 
 
 def find_chrome() -> str:
@@ -416,46 +420,148 @@ class CDPClient:
         return res.get("result", {}).get("value")
 
 
+def build_frame_masks(
+    frame_meta: dict,
+    sprite_alpha: np.ndarray,
+    shadow_alpha: np.ndarray,
+    w: int,
+    h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Place sprite and shadow alpha masks at exact frame coordinates."""
+    p_mask = np.zeros((h, w), dtype=np.uint8)
+    s_mask = np.zeros((h, w), dtype=np.uint8)
+
+    lx = int(frame_meta["left_x"])
+    ty = int(frame_meta["top_y"])
+    sh_h, sh_w = sprite_alpha.shape
+    dx0, dy0 = max(0, lx), max(0, ty)
+    dx1, dy1 = min(w, lx + sh_w), min(h, ty + sh_h)
+    if dx1 > dx0 and dy1 > dy0:
+        p_mask[dy0:dy1, dx0:dx1] = sprite_alpha[dy0 - ty : dy1 - ty, dx0 - lx : dx1 - lx]
+
+    slx = int(frame_meta["sh_left"])
+    sty = int(frame_meta["sh_top"])
+    sd_h, sd_w = shadow_alpha.shape
+    sx0, sy0 = max(0, slx), max(0, sty)
+    sx1, sy1 = min(w, slx + sd_w), min(h, sty + sd_h)
+    if sx1 > sx0 and sy1 > sy0:
+        s_mask[sy0:sy1, sx0:sx1] = shadow_alpha[sy0 - sty : sy1 - sty, sx0 - slx : sx1 - slx]
+
+    return p_mask > 10, s_mask > 10
+
+
+def analyze_stationary_frame(
+    captured_rgb: np.ndarray,
+    clean_board_rgb: np.ndarray,
+    frame_meta: dict,
+    sprite_alpha: np.ndarray,
+    shadow_alpha: np.ndarray,
+    margin: int = 12,
+    diff_threshold: int = 24,
+) -> dict:
+    """
+    On stationary Frame 1, equations directly behind the person have never been seen,
+    so clean whiteboard background inpainting is expected inside the occluded silhouette.
+    We verify:
+      1) Zero person-colored pixels, blur halo, cast shadow, or dark inpaint specks
+         inside (person_mask | shadow_mask) for y >= TOAST_GUARD_Y.
+      2) Unoccluded whiteboard pixels inside the ROI match VP8-decoded clean_board.png.
+    """
+    h, w, _ = clean_board_rgb.shape
+    person_box = frame_meta["person_box"]
+    shadow_box = frame_meta["shadow_box"]
+    x0 = max(0, min(person_box[0], shadow_box[0]) - margin)
+    y0 = max(TOAST_GUARD_Y, min(person_box[1], shadow_box[1]) - margin)
+    x1 = min(w, max(person_box[2], shadow_box[2]) + margin)
+    y1 = min(TRAY_GUARD_Y, max(person_box[3], shadow_box[3]) + margin)
+
+    p_mask_full, s_mask_full = build_frame_masks(frame_meta, sprite_alpha, shadow_alpha, w, h)
+    occ_roi = (p_mask_full | s_mask_full)[y0:y1, x0:x1]
+    cap_roi = captured_rgb[y0:y1, x0:x1].astype(np.int16)
+    cln_roi = clean_board_rgb[y0:y1, x0:x1].astype(np.int16)
+
+    # Pure whiteboard background RGB (median of VP8-decoded clean board, ~[255, 255, 255])
+    wb_bg = np.median(clean_board_rgb.reshape(-1, 3), axis=0).astype(np.int16)
+
+    # 1) Inside occluded silhouette: any deviation > diff_threshold from clean whiteboard bg
+    #    catches leaked person pixels, blur halo, cast shadow, and dark stray inpaint dots.
+    occ_diff = np.max(np.abs(cap_roi - wb_bg), axis=2)
+    occ_count = int(np.sum(occ_roi))
+    occ_leak_mask = occ_roi & (occ_diff > diff_threshold)
+    occ_leak_count = int(np.sum(occ_leak_mask))
+
+    # 2) Outside occluded silhouette inside ROI: pure whiteboard pixels must not show
+    #    darkened shadow/blur/person artifacts relative to clean_board or wb_bg.
+    unocc_wb = (~occ_roi) & (np.min(cln_roi, axis=2) >= 240)
+    unocc_diff = np.max(np.abs(cap_roi - cln_roi), axis=2)
+    unocc_count = int(np.sum(unocc_wb))
+    unocc_leak_count = int(np.sum(unocc_wb & (unocc_diff > diff_threshold)))
+
+    total_checked = occ_count + unocc_count
+    total_leaks = occ_leak_count + unocc_leak_count
+    leak_pct = (100.0 * total_leaks / total_checked) if total_checked > 0 else 0.0
+    max_diff_occ = int(np.max(occ_diff[occ_roi])) if occ_count > 0 else 0
+    max_diff_unocc = int(np.max(unocc_diff[unocc_wb])) if unocc_count > 0 else 0
+
+    return {
+        "roi": [x0, y0, x1, y1],
+        "checked_pixels": total_checked,
+        "occluded_leak_pixels": occ_leak_count,
+        "unoccluded_leak_pixels": unocc_leak_count,
+        "leak_pixels": total_leaks,
+        "leak_pct": round(leak_pct, 3),
+        "max_diff": max(max_diff_occ, max_diff_unocc),
+    }
+
+
 def analyze_hide_region(
     captured_rgb: np.ndarray,
     clean_board_rgb: np.ndarray,
-    person_box: list[int],
-    shadow_box: list[int],
+    frame_meta: dict,
+    sprite_alpha: np.ndarray,
+    shadow_alpha: np.ndarray,
     margin: int = 12,
     diff_threshold: int = 24,
 ) -> dict:
     """
     Evaluate person/blur/cast-shadow artifacts inside the union of
-    person_box and shadow_box (+ margin) on clean whiteboard pixels.
+    person_box and shadow_box (+ margin, y >= TOAST_GUARD_Y) against VP8-decoded clean_board.png.
     """
     h, w, _ = clean_board_rgb.shape
+    person_box = frame_meta["person_box"]
+    shadow_box = frame_meta["shadow_box"]
     x0 = max(0, min(person_box[0], shadow_box[0]) - margin)
-    y0 = max(0, min(person_box[1], shadow_box[1]) - margin)
+    y0 = max(TOAST_GUARD_Y, min(person_box[1], shadow_box[1]) - margin)
     x1 = min(w, max(person_box[2], shadow_box[2]) + margin)
-    y1 = min(h, max(person_box[3], shadow_box[3]) + margin)
+    y1 = min(TRAY_GUARD_Y, max(person_box[3], shadow_box[3]) + margin)
+
+    p_mask_full, s_mask_full = build_frame_masks(frame_meta, sprite_alpha, shadow_alpha, w, h)
+    shadow_only_roi = (s_mask_full & (~p_mask_full))[y0:y1, x0:x1]
 
     cap_roi = captured_rgb[y0:y1, x0:x1].astype(np.int16)
     cln_roi = clean_board_rgb[y0:y1, x0:x1].astype(np.int16)
 
-    # Whiteboard background pixels (exclude dark marker ink strokes so Frame-1
-    # inpainting over occluded marker strokes is not misclassified as person leak)
-    whiteboard_mask = np.min(cln_roi, axis=2) >= 218
+    # Pure whiteboard pixels (excludes dark marker ink strokes & their AA fringes)
+    whiteboard_mask = np.min(cln_roi, axis=2) >= 240
 
     abs_diff = np.abs(cap_roi - cln_roi)
     max_channel_diff = np.max(abs_diff, axis=2)
 
     leak_mask = whiteboard_mask & (max_channel_diff > diff_threshold)
+    shadow_leak_mask = whiteboard_mask & shadow_only_roi & (max_channel_diff > diff_threshold)
+
     wb_count = int(np.sum(whiteboard_mask))
     leak_count = int(np.sum(leak_mask))
+    shadow_leak_count = int(np.sum(shadow_leak_mask))
     leak_pct = (100.0 * leak_count / wb_count) if wb_count > 0 else 0.0
     max_diff = int(np.max(max_channel_diff[whiteboard_mask])) if wb_count > 0 else 0
     mean_diff = float(np.mean(max_channel_diff[whiteboard_mask])) if wb_count > 0 else 0.0
 
-    # Also check left-board equation preservation when unobstructed
     return {
         "roi": [x0, y0, x1, y1],
         "whiteboard_pixels": wb_count,
         "leak_pixels": leak_count,
+        "shadow_only_leak_pixels": shadow_leak_count,
         "leak_pct": round(leak_pct, 3),
         "max_diff": max_diff,
         "mean_diff": round(mean_diff, 2),
@@ -463,9 +569,9 @@ def analyze_hide_region(
 
 
 def analyze_left_board_preservation(captured_rgb: np.ndarray, clean_board_rgb: np.ndarray) -> dict:
-    """Verify left-side equations (x in 40..230, y in 35..255) are crisp and uncorrupted."""
-    cap_roi = captured_rgb[35:255, 40:230].astype(np.int16)
-    cln_roi = clean_board_rgb[35:255, 40:230].astype(np.int16)
+    """Verify left-side equations (x in 40..230, y in 60..255) are crisp and uncorrupted."""
+    cap_roi = captured_rgb[TOAST_GUARD_Y:255, 40:230].astype(np.int16)
+    cln_roi = clean_board_rgb[TOAST_GUARD_Y:255, 40:230].astype(np.int16)
     mae = float(np.mean(np.abs(cap_roi - cln_roi)))
     return {"left_board_mae": round(mae, 2)}
 
@@ -492,13 +598,26 @@ def find_nearest_meta(frames_meta: list[dict], t_sec: float) -> dict:
 
 
 def run_e2e(baseline_mode: bool = False) -> int:
-    if not FIXTURE_WEBM.is_file() or not FIXTURE_META.is_file() or not CLEAN_BOARD_PNG.is_file():
+    if (
+        not FIXTURE_WEBM.is_file()
+        or not FIXTURE_META.is_file()
+        or not CLEAN_BOARD_PNG.is_file()
+        or not SPRITE_ALPHA_PNG.is_file()
+        or not SHADOW_ALPHA_PNG.is_file()
+    ):
         print("Fixture missing; generating via generate_fixture.py...")
         from generate_fixture import generate_all
         generate_all(ARTIFACTS_DIR)
 
     meta = json.loads(FIXTURE_META.read_text(encoding="utf-8"))
+    if "left_x" not in meta["frames"][0]:
+        from generate_fixture import generate_all
+        generate_all(ARTIFACTS_DIR)
+        meta = json.loads(FIXTURE_META.read_text(encoding="utf-8"))
+
     clean_board_rgb = np.array(Image.open(CLEAN_BOARD_PNG).convert("RGB"), dtype=np.uint8)
+    sprite_alpha = np.array(Image.open(SPRITE_ALPHA_PNG).convert("L"), dtype=np.uint8)
+    shadow_alpha = np.array(Image.open(SHADOW_ALPHA_PNG).convert("L"), dtype=np.uint8)
 
     video_bytes = FIXTURE_WEBM.read_bytes()
     video_url = "https://www.youtube.com/hugo_fixture.webm"
@@ -668,13 +787,15 @@ def run_e2e(baseline_mode: bool = False) -> int:
 
         prefix = "baseline" if baseline_mode else "e2e"
 
-        # 1) Stationary Frame-1 Check (t = 0.8s)
+        # 1) Stationary Frame-1 Check (t = 0.82s)
         t_stat = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         stat_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_stationary.png")
         m_stat = find_nearest_meta(meta["frames"], t_stat)
-        stat_res = analyze_hide_region(stat_rgb, clean_board_rgb, m_stat["person_box"], m_stat["shadow_box"])
+        stat_res = analyze_stationary_frame(
+            stat_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha
+        )
         report["stationary"] = stat_res
-        if stat_res["leak_pct"] > 0.5:
+        if stat_res["leak_pct"] > 0.2:
             failures.append(
                 f"Stationary hide artifact at t={t_stat:.2f}s: {stat_res['leak_pixels']} leaked px ({stat_res['leak_pct']}%), max_diff={stat_res['max_diff']}"
             )
@@ -699,11 +820,13 @@ def run_e2e(baseline_mode: bool = False) -> int:
         mid_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_mid_motion.png")
         t_after = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         m_mid = find_nearest_meta(meta["frames"], 0.5 * (t_before + t_after))
-        mid_res = analyze_hide_region(mid_rgb, clean_board_rgb, m_mid["person_box"], m_mid["shadow_box"])
+        mid_res = analyze_hide_region(
+            mid_rgb, clean_board_rgb, m_mid, sprite_alpha, shadow_alpha
+        )
         report["mid_motion"] = mid_res
-        if mid_res["leak_pct"] > 0.8:
+        if mid_res["leak_pct"] > 0.35:
             failures.append(
-                f"Mid-motion hide artifact at t={t_before:.2f}..{t_after:.2f}s: {mid_res['leak_pixels']} leaked px ({mid_res['leak_pct']}%), max_diff={mid_res['max_diff']}"
+                f"Mid-motion hide artifact at t={t_before:.2f}..{t_after:.2f}s: {mid_res['leak_pixels']} leaked px ({mid_res['leak_pct']}%, shadow_only={mid_res['shadow_only_leak_pixels']}), max_diff={mid_res['max_diff']}"
             )
 
         # 3) Post-Pass Check (let playback reach >= 4.4s)
@@ -717,15 +840,17 @@ def run_e2e(baseline_mode: bool = False) -> int:
         t_post = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         post_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_post_pass.png")
         m_post = find_nearest_meta(meta["frames"], t_post)
-        post_res = analyze_hide_region(post_rgb, clean_board_rgb, m_post["person_box"], m_post["shadow_box"])
+        post_res = analyze_hide_region(
+            post_rgb, clean_board_rgb, m_post, sprite_alpha, shadow_alpha
+        )
         left_res = analyze_left_board_preservation(post_rgb, clean_board_rgb)
         post_res.update(left_res)
         report["post_pass"] = post_res
-        if post_res["leak_pct"] > 0.5:
+        if post_res["leak_pct"] > 0.25:
             failures.append(
-                f"Post-pass hide artifact at t={t_post:.2f}s: {post_res['leak_pixels']} leaked px ({post_res['leak_pct']}%), max_diff={post_res['max_diff']}"
+                f"Post-pass hide artifact at t={t_post:.2f}s: {post_res['leak_pixels']} leaked px ({post_res['leak_pct']}%, shadow_only={post_res['shadow_only_leak_pixels']}), max_diff={post_res['max_diff']}"
             )
-        if post_res["left_board_mae"] > 12.0:
+        if post_res["left_board_mae"] > 10.0:
             failures.append(
                 f"Left-side board equations corrupted after person walked away: MAE={post_res['left_board_mae']}"
             )
