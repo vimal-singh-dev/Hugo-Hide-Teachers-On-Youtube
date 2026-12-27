@@ -1,0 +1,222 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const maskUtils = require("../../shared/mask-utils.js");
+
+function naiveDilate2D(src, w, h, r) {
+  const out = new Uint8Array(w * h);
+  if (r <= 0) {
+    out.set(src);
+    return out;
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r);
+    const y1 = Math.min(h - 1, y + r);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r);
+      const x1 = Math.min(w - 1, x + r);
+      let maxVal = 0;
+      for (let yy = y0; yy <= y1; yy++) {
+        for (let xx = x0; xx <= x1; xx++) {
+          const v = src[yy * w + xx];
+          if (v > maxVal) maxVal = v;
+        }
+      }
+      out[y * w + x] = maxVal;
+    }
+  }
+  return out;
+}
+
+function naiveBoxBlurSeparable(src, w, h, r) {
+  const out = new Uint8Array(w * h);
+  if (r <= 0) {
+    out.set(src);
+    return out;
+  }
+  const span = 2 * r + 1;
+  const half = r;
+  const tmp = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      for (let k = -r; k <= r; k++) {
+        const xx = Math.min(w - 1, Math.max(0, x + k));
+        sum += src[y * w + xx];
+      }
+      tmp[y * w + x] = ((sum + half) / span) | 0;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      for (let k = -r; k <= r; k++) {
+        const yy = Math.min(h - 1, Math.max(0, y + k));
+        sum += tmp[yy * w + x];
+      }
+      out[y * w + x] = ((sum + half) / span) | 0;
+    }
+  }
+  return out;
+}
+
+function makePatternMask(w, h, seed = 1337) {
+  const buf = new Uint8Array(w * h);
+  let s = seed >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    buf[i] = (s >>> 24) & 0xff;
+  }
+  return buf;
+}
+
+test("dilateMaskSeparable matches naive O(W*H*r) 2D box-max byte-for-byte across dimensions, radii, and edges", () => {
+  const cases = [
+    { w: 1, h: 1, r: 0 },
+    { w: 1, h: 1, r: 3 },
+    { w: 5, h: 4, r: 1 },
+    { w: 5, h: 4, r: 2 },
+    { w: 17, h: 13, r: 0 },
+    { w: 17, h: 13, r: 1 },
+    { w: 17, h: 13, r: 2 },
+    { w: 17, h: 13, r: 3 },
+    { w: 17, h: 13, r: 4 },
+    { w: 17, h: 13, r: 7 },
+    { w: 256, h: 144, r: 2 },
+    { w: 256, h: 144, r: 5 },
+  ];
+
+  const scratch = {};
+  for (const { w, h, r } of cases) {
+    const src = makePatternMask(w, h, w * 31 + h * 17 + r);
+    const expected = naiveDilate2D(src, w, h, r);
+    const out = new Uint8Array(w * h);
+    const actual = maskUtils.dilateMaskSeparable(src, out, w, h, r, scratch);
+    assert.deepEqual(
+      actual,
+      expected,
+      `Mismatch for dilateMaskSeparable(${w}x${h}, r=${r})`
+    );
+  }
+
+  // Corner and edge impulse checks + in-place src === dst safety
+  const w = 11;
+  const h = 9;
+  const impulse = new Uint8Array(w * h);
+  impulse[0] = 250;
+  impulse[w - 1] = 200;
+  impulse[(h - 1) * w] = 180;
+  impulse[h * w - 1] = 255;
+  impulse[Math.floor(h / 2) * w + Math.floor(w / 2)] = 220;
+
+  for (const r of [1, 2, 3]) {
+    const expected = naiveDilate2D(impulse, w, h, r);
+    const inPlace = impulse.slice();
+    const actual = maskUtils.dilateMaskSeparable(inPlace, inPlace, w, h, r, scratch);
+    assert.deepEqual(actual, expected, `Edge impulse / in-place mismatch for r=${r}`);
+  }
+});
+
+test("boxBlurSeparable matches naive separable clamped-edge reference across edges and radii", () => {
+  const cases = [
+    { w: 1, h: 1, r: 1 },
+    { w: 4, h: 4, r: 1 },
+    { w: 19, h: 11, r: 0 },
+    { w: 19, h: 11, r: 1 },
+    { w: 19, h: 11, r: 2 },
+    { w: 64, h: 36, r: 1 },
+    { w: 256, h: 144, r: 1 },
+  ];
+
+  const scratch = {};
+  for (const { w, h, r } of cases) {
+    const src = makePatternMask(w, h, w * 97 + h * 13 + r);
+    const expected = naiveBoxBlurSeparable(src, w, h, r);
+    const out = new Uint8Array(w * h);
+    const actual = maskUtils.boxBlurSeparable(src, out, w, h, r, scratch);
+    assert.deepEqual(
+      actual,
+      expected,
+      `Mismatch for boxBlurSeparable(${w}x${h}, r=${r})`
+    );
+  }
+});
+
+test("computeDilateRadius enforces full-hide minimum floor even when maskExpansion is 0", () => {
+  const fullHideZero = maskUtils.computeDilateRadius(0, 256, true);
+  assert.ok(fullHideZero.dilateR >= 2, `Expected full-hide dilateR >= 2, got ${fullHideZero.dilateR}`);
+  assert.ok(fullHideZero.wideR > fullHideZero.dilateR, "wideR must exceed dilateR");
+  assert.equal(fullHideZero.blurR, 1);
+
+  const fullHideLow = maskUtils.computeDilateRadius(1, 256, true);
+  assert.ok(fullHideLow.dilateR >= 2);
+
+  const ghostZero = maskUtils.computeDilateRadius(0, 256, false);
+  assert.equal(ghostZero.dilateR, 0, "Non-full-hide with maskExpansion=0 should allow dilateR=0");
+  assert.ok(ghostZero.wideR >= 3);
+
+  const fullHideLarge = maskUtils.computeDilateRadius(18, 256, true);
+  assert.ok(fullHideLarge.dilateR >= fullHideZero.dilateR);
+
+  const fullHide512 = maskUtils.computeDilateRadius(0, 512, true);
+  assert.ok(fullHide512.dilateR >= fullHideZero.dilateR);
+});
+
+test("packMaskRgb returns Uint8Array(w*h*3) with [m_dilated, m_soft, m_wide] and reuses buffer on same dims", () => {
+  const w = 32;
+  const h = 18;
+  const raw = new Uint8Array(w * h);
+  for (let y = 5; y < 13; y++) {
+    for (let x = 10; x < 20; x++) {
+      raw[y * w + x] = 240;
+    }
+  }
+
+  const scratch = {};
+  const res1 = maskUtils.packMaskRgb(raw, w, h, { maskExpansion: 2, isFullHide: true }, scratch);
+  assert.ok(res1.rgb instanceof Uint8Array);
+  assert.equal(res1.rgb.length, w * h * 3);
+  assert.equal(res1.width, w);
+  assert.equal(res1.height, h);
+
+  for (let i = 0; i < w * h; i++) {
+    const mDilated = res1.rgb[i * 3];
+    const mSoft = res1.rgb[i * 3 + 1];
+    const mWide = res1.rgb[i * 3 + 2];
+    assert.ok(
+      mWide >= mDilated,
+      `Expected m_wide (${mWide}) >= m_dilated (${mDilated}) at pixel ${i}`
+    );
+    assert.ok(mSoft >= 0 && mSoft <= 255);
+  }
+
+  const centerIdx = (9 * w + 15) * 3;
+  assert.equal(res1.rgb[centerIdx], 240);
+  assert.equal(res1.rgb[centerIdx + 2], 240);
+
+  const cornerIdx = 0;
+  assert.equal(res1.rgb[cornerIdx], 0);
+  assert.equal(res1.rgb[cornerIdx + 1], 0);
+  assert.equal(res1.rgb[cornerIdx + 2], 0);
+
+  // Repeated call with identical dimensions must reuse the exact same rgb buffer
+  const raw2 = makePatternMask(w, h, 999);
+  const res2 = maskUtils.packMaskRgb(raw2, w, h, { maskExpansion: 6, isFullHide: true }, scratch);
+  assert.strictEqual(res2.rgb, res1.rgb, "Expected packMaskRgb to reuse the same Uint8Array instance");
+  assert.strictEqual(res2.rgb.buffer, res1.rgb.buffer, "Expected packMaskRgb to reuse the same ArrayBuffer");
+
+  // Dimension change allocates appropriately sized buffer
+  const w2 = 40;
+  const h2 = 22;
+  const res3 = maskUtils.packMaskRgb(
+    makePatternMask(w2, h2, 7),
+    w2,
+    h2,
+    { maskExpansion: 6, isFullHide: true },
+    scratch
+  );
+  assert.ok(res3.rgb instanceof Uint8Array);
+  assert.equal(res3.rgb.length, w2 * h2 * 3);
+});

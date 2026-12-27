@@ -3,3 +3,8 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+dist/
+node_modules/
+tests/artifacts/
+*.zip
+
