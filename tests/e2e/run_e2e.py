@@ -2,8 +2,9 @@
 Real-Chrome E2E, Pixel, Segmentation, Latency, Memory & Error Harness for Hugo.
 
 Usage:
-  python tests/e2e/run_e2e.py             # Strict mode (fails on any R1/R2/error failure)
-  python tests/e2e/run_e2e.py --baseline  # M1 diagnostic mode (logs baseline failures, exits 0 if harness runs)
+  python tests/e2e/run_e2e.py              # Full R1 + R2 + R3 strict E2E suite
+  python tests/e2e/run_e2e.py --r1-r2-only # Run R1 + R2 checks only (skip R3)
+  python tests/e2e/run_e2e.py --baseline   # Diagnostic mode (logs failures, exits 0)
 """
 
 import argparse
@@ -17,11 +18,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.request
-from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +36,32 @@ SHADOW_ALPHA_PNG = ARTIFACTS_DIR / "shadow_alpha.png"
 TOAST_GUARD_Y = 60  # Top toast (#yt-boardview-toast) occupies y < 56; lecturer & shadow sit at y >= 68
 TRAY_GUARD_Y = 322  # Excludes .ytp-chrome-bottom (y=324..360, incl. .ytp-boardview-btn) & whiteboard tray
 
+# Exact M3 Popup selectors (popup.html)
+POPUP_SELECTORS = {
+    "controls_tab_btn": "#tabControlsBtn",
+    "notes_tab_btn": "#tabNotesBtn",
+    "controls_panel": "#controlsTab",
+    "notes_panel": "#notesTab",
+    "status_text": "#statusText",
+    "capture_board_btn": "#captureBoardBtn",
+    "copy_board_btn": "#copyBoardBtn",
+    "zoom_out_btn": "#zoomOutBtn",
+    "zoom_value": "#zoomValue",
+    "zoom_in_btn": "#zoomInBtn",
+    "zoom_reset_btn": "#zoomResetBtn",
+    "peek_btn": "#peekBtn",
+    "controls_feedback": "#controlsFeedback",
+    "notes_video_title": "#notesVideoTitle",
+    "notes_live_time": "#notesLiveTime",
+    "note_input": "#noteInput",
+    "add_note_btn": "#addNoteBtn",
+    "quick_bookmark_btn": "#quickBookmarkBtn",
+    "notes_list": "#notesList",
+    "export_md_btn": "#exportMdBtn",
+    "copy_md_btn": "#copyMdBtn",
+    "notes_feedback": "#notesFeedback",
+}
+
 
 def find_chrome() -> str:
     candidates = [
@@ -50,64 +74,6 @@ def find_chrome() -> str:
         if c and os.path.isfile(c):
             return c
     raise RuntimeError("Chrome/Edge binary not found")
-
-
-class RangeVideoHandler(BaseHTTPRequestHandler):
-    """HTTP server with Range/206 + CORS support so <video> seeks reliably."""
-
-    video_bytes: bytes = b""
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Range")
-        self.end_headers()
-
-    def do_GET(self):
-        if self.path.split("?")[0] != "/lecture_fixture.webm":
-            self.send_response(404)
-            self.end_headers()
-            return
-
-        data = self.video_bytes
-        total = len(data)
-        range_hdr = self.headers.get("Range")
-
-        if range_hdr:
-            m = re.match(r"bytes=(\d+)-(\d*)", range_hdr)
-            if not m:
-                self.send_response(416)
-                self.end_headers()
-                return
-            start = int(m.group(1))
-            end = int(m.group(2)) if m.group(2) else total - 1
-            end = min(end, total - 1)
-            if start > end or start >= total:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{total}")
-                self.end_headers()
-                return
-            chunk = data[start : end + 1]
-            self.send_response(206)
-            self.send_header("Content-Type", "video/webm")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(chunk)
-        else:
-            self.send_response(200)
-            self.send_header("Content-Type", "video/webm")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(total))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(data)
-
-    def log_message(self, *args):
-        pass
 
 
 def build_mock_youtube_html(video_url: str) -> str:
@@ -195,6 +161,7 @@ def build_mock_youtube_html(video_url: str) -> str:
       maskTimes: [],
       lastMaskRecvTs: 0,
       videoClicks: 0,
+      renderedFrames: 0,
     }};
     window.addEventListener("message", (ev) => {{
       const d = ev.data;
@@ -222,7 +189,9 @@ def build_mock_youtube_html(video_url: str) -> str:
       }}
     }});
     const vid = document.querySelector("video.html5-main-video");
-    vid.addEventListener("click", () => {{
+    const player = document.getElementById("movie_player");
+    player.addEventListener("click", (e) => {{
+      if (e.target.closest && e.target.closest(".ytp-chrome-bottom")) return;
       window.__hugoTestStats.videoClicks++;
       if (vid.paused) vid.play(); else vid.pause();
     }});
@@ -263,9 +232,12 @@ class CDPClient:
             tinfo = params.get("targetInfo", {})
             if sid:
                 self.attached_sessions[sid] = tinfo.get("url", "")
-                # Enable Runtime & Log on child target (e.g. segmenter.html iframe)
                 self.send_async("Runtime.enable", {}, session_id=sid)
                 self.send_async("Log.enable", {}, session_id=sid)
+        elif method == "Target.detachedFromTarget":
+            sid = params.get("sessionId")
+            if sid and sid in self.attached_sessions:
+                del self.attached_sessions[sid]
         elif method == "Runtime.exceptionThrown":
             ex = params.get("exceptionDetails", {})
             self.runtime_exceptions.append(
@@ -459,14 +431,6 @@ def analyze_stationary_frame(
     margin: int = 12,
     diff_threshold: int = 24,
 ) -> dict:
-    """
-    On stationary Frame 1, equations directly behind the person have never been seen,
-    so clean whiteboard background inpainting is expected inside the occluded silhouette.
-    We verify:
-      1) Zero person-colored pixels, blur halo, cast shadow, or dark inpaint specks
-         inside (person_mask | shadow_mask) for y >= TOAST_GUARD_Y.
-      2) Unoccluded whiteboard pixels inside the ROI match VP8-decoded clean_board.png.
-    """
     h, w, _ = clean_board_rgb.shape
     person_box = frame_meta["person_box"]
     shadow_box = frame_meta["shadow_box"]
@@ -480,18 +444,12 @@ def analyze_stationary_frame(
     cap_roi = captured_rgb[y0:y1, x0:x1].astype(np.int16)
     cln_roi = clean_board_rgb[y0:y1, x0:x1].astype(np.int16)
 
-    # Pure whiteboard background RGB (median of VP8-decoded clean board, ~[255, 255, 255])
     wb_bg = np.median(clean_board_rgb.reshape(-1, 3), axis=0).astype(np.int16)
 
-    # 1) Inside occluded silhouette: any deviation > diff_threshold from clean whiteboard bg
-    #    catches leaked person pixels, blur halo, cast shadow, and dark stray inpaint dots.
     occ_diff = np.max(np.abs(cap_roi - wb_bg), axis=2)
     occ_count = int(np.sum(occ_roi))
-    occ_leak_mask = occ_roi & (occ_diff > diff_threshold)
-    occ_leak_count = int(np.sum(occ_leak_mask))
+    occ_leak_count = int(np.sum(occ_roi & (occ_diff > diff_threshold)))
 
-    # 2) Outside occluded silhouette inside ROI: pure whiteboard pixels must not show
-    #    darkened shadow/blur/person artifacts relative to clean_board or wb_bg.
     unocc_wb = (~occ_roi) & (np.min(cln_roi, axis=2) >= 240)
     unocc_diff = np.max(np.abs(cap_roi - cln_roi), axis=2)
     unocc_count = int(np.sum(unocc_wb))
@@ -523,10 +481,6 @@ def analyze_hide_region(
     margin: int = 12,
     diff_threshold: int = 24,
 ) -> dict:
-    """
-    Evaluate person/blur/cast-shadow artifacts inside the union of
-    person_box and shadow_box (+ margin, y >= TOAST_GUARD_Y) against VP8-decoded clean_board.png.
-    """
     h, w, _ = clean_board_rgb.shape
     person_box = frame_meta["person_box"]
     shadow_box = frame_meta["shadow_box"]
@@ -541,9 +495,7 @@ def analyze_hide_region(
     cap_roi = captured_rgb[y0:y1, x0:x1].astype(np.int16)
     cln_roi = clean_board_rgb[y0:y1, x0:x1].astype(np.int16)
 
-    # Pure whiteboard pixels (excludes dark marker ink strokes & their AA fringes)
     whiteboard_mask = np.min(cln_roi, axis=2) >= 240
-
     abs_diff = np.abs(cap_roi - cln_roi)
     max_channel_diff = np.max(abs_diff, axis=2)
 
@@ -569,7 +521,6 @@ def analyze_hide_region(
 
 
 def analyze_left_board_preservation(captured_rgb: np.ndarray, clean_board_rgb: np.ndarray) -> dict:
-    """Verify left-side equations (x in 40..230, y in 60..255) are crisp and uncorrupted."""
     cap_roi = captured_rgb[TOAST_GUARD_Y:255, 40:230].astype(np.int16)
     cln_roi = clean_board_rgb[TOAST_GUARD_Y:255, 40:230].astype(np.int16)
     mae = float(np.mean(np.abs(cap_roi - cln_roi)))
@@ -597,7 +548,408 @@ def find_nearest_meta(frames_meta: list[dict], t_sec: float) -> dict:
     return frames_meta[idx]
 
 
-def run_e2e(baseline_mode: bool = False) -> int:
+def dispatch_alt_shortcut(cdp: CDPClient, letter: str):
+    """Send trusted Alt+<letter> shortcut via CDP Input.dispatchKeyEvent."""
+    code = f"Key{letter.upper()}"
+    key = letter.lower()
+    vk = ord(letter.upper())
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {
+            "type": "keyDown",
+            "modifiers": 1,  # Alt
+            "windowsVirtualKeyCode": vk,
+            "code": code,
+            "key": key,
+        },
+    )
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {
+            "type": "keyUp",
+            "modifiers": 1,
+            "windowsVirtualKeyCode": vk,
+            "code": code,
+            "key": key,
+        },
+    )
+
+
+def dispatch_click(cdp: CDPClient, x: int, y: int):
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+    )
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+    )
+
+
+def seek_video(cdp: CDPClient, t_sec: float):
+    cdp.eval_js(
+        f"""new Promise((resolve) => {{
+          const v = document.querySelector('video.html5-main-video');
+          const onSeeked = () => {{ v.removeEventListener('seeked', onSeeked); resolve(v.currentTime); }};
+          v.addEventListener('seeked', onSeeked);
+          v.currentTime = {t_sec};
+        }})"""
+    )
+
+
+def seek_and_wait_mask(cdp: CDPClient, t_sec: float, timeout_s: float = 10.0):
+    prev_count = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+    seek_video(cdp, t_sec)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        cdp.pump(0.08)
+        cur_count = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+        if cur_count > prev_count:
+            cdp.pump(0.1)
+            return
+    raise RuntimeError(f"Timed out waiting for MASK_RESULT after seek({t_sec})")
+
+
+def open_popup_session(cdp: CDPClient, dport: int, ext_id: str) -> tuple[str, CDPClient]:
+    """Open popup.html in a top-level tab and attach a dedicated CDPClient to its target."""
+    popup_url = f"chrome-extension://{ext_id}/popup.html"
+    res = cdp.call("Target.createTarget", {"url": popup_url})
+    tid = res["targetId"]
+
+    popup_ws_url = None
+    for _ in range(50):
+        time.sleep(0.08)
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{dport}/json/list").read())
+        for t in targets:
+            if t.get("id") == tid or t.get("url", "").startswith(popup_url):
+                popup_ws_url = t.get("webSocketDebuggerUrl")
+                break
+        if popup_ws_url:
+            break
+    if not popup_ws_url:
+        raise RuntimeError("Could not find popup.html target in /json/list")
+
+    p_cdp = CDPClient(popup_ws_url)
+    p_cdp.call("Runtime.enable")
+    p_cdp.call("Log.enable")
+    p_cdp.call("Page.enable")
+
+    for _ in range(40):
+        p_cdp.pump(0.05)
+        ready = p_cdp.eval_js("document.readyState === 'complete'", await_promise=False)
+        if ready:
+            break
+    return tid, p_cdp
+
+
+def send_tab_msg(p_cdp: CDPClient, payload: dict):
+    expr = f"""new Promise((resolve) => {{
+      chrome.tabs.query({{ url: 'https://www.youtube.com/*' }}, (tabs) => {{
+        if (!tabs || !tabs.length) return resolve({{ ok: false, error: 'NO_YT_TAB' }});
+        chrome.tabs.sendMessage(tabs[0].id, {json.dumps(payload)}, (res) => {{
+          if (chrome.runtime.lastError) return resolve({{ ok: false, error: chrome.runtime.lastError.message }});
+          resolve(res);
+        }});
+      }});
+    }})"""
+    return p_cdp.eval_js(expr, await_promise=True)
+
+
+def run_r3_checks(
+    cdp: CDPClient,
+    dport: int,
+    ext_id: str,
+    meta: dict,
+    clean_board_rgb: np.ndarray,
+    sprite_alpha: np.ndarray,
+    shadow_alpha: np.ndarray,
+    failures: list[str],
+    report: dict,
+):
+    r3_report: dict = {}
+    popup_tid, p_cdp = open_popup_session(cdp, dport, ext_id)
+    try:
+        p_cdp.pump(0.25)
+
+        # 0) Check popup container height (< 560px) on Controls tab
+        controls_h = p_cdp.eval_js(
+            "Math.max(document.querySelector('.container').getBoundingClientRect().height, document.body.scrollHeight)",
+            await_promise=False,
+        )
+        r3_report["controls_height_px"] = round(float(controls_h), 1)
+        if controls_h >= 560:
+            failures.append(f"Controls popup height {controls_h}px exceeds 560px budget")
+
+        # Seek to stationary t=0.82s while Hugo is enabled and wait for fresh mask
+        cdp.eval_js("document.querySelector('video.html5-main-video').pause()", await_promise=False)
+        seek_and_wait_mask(cdp, 0.82)
+
+        # 1) Zoom & Pan via Popup UI + Click-to-Play Preservation + Alt+0 Reset
+        base_rgb = capture_player_rgb(cdp)
+        zoom_ui = p_cdp.eval_js(
+            """(async () => {
+              document.querySelector('#zoomInBtn').click();
+              await new Promise(r => setTimeout(r, 150));
+              document.querySelector('#zoomInBtn').click();
+              await new Promise(r => setTimeout(r, 150));
+              return {
+                zoomText: document.querySelector('#zoomValue').textContent,
+                feedback: document.querySelector('#controlsFeedback').textContent
+              };
+            })()""",
+            await_promise=True,
+        )
+        cdp.pump(0.2)
+        zoomed_rgb = capture_player_rgb(cdp)
+        zoom_diff = float(np.mean(np.abs(zoomed_rgb.astype(np.int16) - base_rgb.astype(np.int16))))
+        r3_report["zoom_ui"] = {**zoom_ui, "visual_diff": round(zoom_diff, 2)}
+        if zoom_ui.get("zoomText") != "1.5x" or zoom_diff < 2.0:
+            failures.append(f"Popup zoom failed: {zoom_ui}, diff={zoom_diff:.2f}")
+
+        # Also test SET_ZOOM(2.0) directly for stronger zoom coverage
+        zoom_res = send_tab_msg(p_cdp, {"type": "SET_ZOOM", "zoom": 2.0, "panX": 0.1, "panY": 0.0})
+        cdp.pump(0.15)
+        if not zoom_res or not zoom_res.get("ok"):
+            failures.append(f"SET_ZOOM 2.0 failed: {zoom_res}")
+
+        # 2) Clean Board Snapshot while zoomed (must output full 640x360 unzoomed clean PNG)
+        snap_res = send_tab_msg(p_cdp, {"type": "CAPTURE_BOARD"})
+        snap_ok = bool(snap_res and snap_res.get("ok") and str(snap_res.get("dataUrl", "")).startswith("data:image/png;base64,"))
+        if snap_ok:
+            raw_png = base64.b64decode(snap_res["dataUrl"].split(",", 1)[1])
+            snap_img = Image.open(io.BytesIO(raw_png)).convert("RGB")
+            snap_size = list(snap_img.size)
+            snap_stat = analyze_stationary_frame(
+                np.array(snap_img, dtype=np.uint8),
+                clean_board_rgb,
+                find_nearest_meta(meta["frames"], 0.82),
+                sprite_alpha,
+                shadow_alpha,
+            )
+            r3_report["snapshot"] = {"size": snap_size, **snap_stat}
+            if snap_size != [640, 360] or snap_stat["leak_pct"] > 0.25:
+                failures.append(f"Snapshot invalid or leaked person pixels: size={snap_size}, stat={snap_stat}")
+        else:
+            r3_report["snapshot"] = {"ok": False, "res": snap_res}
+            failures.append(f"CAPTURE_BOARD failed: {snap_res}")
+
+        # Test popup Snapshot button download trigger + Copy Image clipboard path
+        dl_res = p_cdp.eval_js(
+            """(async () => {
+              let lastBlob = null;
+              let lastFilename = null;
+              const origCreate = URL.createObjectURL;
+              URL.createObjectURL = (b) => { lastBlob = b; return 'blob:hugo-test-snap'; };
+              const origClick = HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click = function() { lastFilename = this.download; };
+              let copiedMime = null;
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: {
+                  write: async (items) => { copiedMime = items && items[0] ? items[0].types : null; },
+                  writeText: async (txt) => { window.__copiedText = txt; }
+                }
+              });
+              document.querySelector('#captureBoardBtn').click();
+              await new Promise(r => setTimeout(r, 250));
+              const snapFeedback = document.querySelector('#controlsFeedback').textContent;
+              document.querySelector('#copyBoardBtn').click();
+              await new Promise(r => setTimeout(r, 250));
+              const copyFeedback = document.querySelector('#controlsFeedback').textContent;
+              URL.createObjectURL = origCreate;
+              HTMLAnchorElement.prototype.click = origClick;
+              return {
+                filename: lastFilename,
+                blobSize: lastBlob ? lastBlob.size : 0,
+                blobType: lastBlob ? lastBlob.type : null,
+                snapFeedback,
+                copiedMime,
+                copyFeedback
+              };
+            })()""",
+            await_promise=True,
+        )
+        r3_report["popup_snapshot_and_copy"] = dl_res
+        if not dl_res.get("filename", "").startswith("hugo-board-") or dl_res.get("blobSize", 0) < 1000:
+            failures.append(f"Popup Snapshot button download failed: {dl_res}")
+        if not dl_res.get("copiedMime") or "image/png" not in dl_res.get("copiedMime", []):
+            failures.append(f"Popup Copy Image clipboard failed: {dl_res}")
+
+        # Click without dragging while zoomed -> must preserve YouTube play/pause click
+        clicks_before = cdp.eval_js("window.__hugoTestStats.videoClicks", await_promise=False)
+        dispatch_click(cdp, 320, 180)
+        cdp.pump(0.15)
+        clicks_after = cdp.eval_js("window.__hugoTestStats.videoClicks", await_promise=False)
+        cdp.eval_js("document.querySelector('video.html5-main-video').pause()", await_promise=False)
+        r3_report["click_preserved_while_zoomed"] = clicks_after > clicks_before
+        if clicks_after <= clicks_before:
+            failures.append("Click without drag while zoomed did not trigger YouTube player click")
+
+        # Reset zoom via Alt+0
+        dispatch_alt_shortcut(cdp, "0")
+        cdp.pump(0.2)
+        reset_rgb = capture_player_rgb(cdp)
+        reset_diff = float(np.mean(np.abs(reset_rgb.astype(np.int16) - base_rgb.astype(np.int16))))
+        r3_report["alt0_reset_diff"] = round(reset_diff, 2)
+        if reset_diff > 5.0:
+            failures.append(f"Alt+0 did not reset zoom back to 1.0x (diff={reset_diff:.2f})")
+
+        # 3) Quick Teacher Peek (Alt+P)
+        seek_and_wait_mask(cdp, 0.82)
+        dispatch_alt_shortcut(cdp, "p")
+        cdp.pump(0.25)
+        peek_on_rgb = capture_player_rgb(cdp)
+        m_stat = find_nearest_meta(meta["frames"], 0.82)
+        peek_on_stat = analyze_stationary_frame(peek_on_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha)
+
+        dispatch_alt_shortcut(cdp, "p")
+        cdp.pump(0.25)
+        peek_off_rgb = capture_player_rgb(cdp)
+        peek_off_stat = analyze_stationary_frame(peek_off_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha)
+        r3_report["peek"] = {
+            "on_occluded_leak_pixels": peek_on_stat["occluded_leak_pixels"],
+            "off_occluded_leak_pixels": peek_off_stat["occluded_leak_pixels"],
+        }
+        if peek_on_stat["occluded_leak_pixels"] < 5000:
+            failures.append(f"Alt+P peek ON did not reveal lecturer: {peek_on_stat}")
+        if peek_off_stat["leak_pct"] > 0.25:
+            failures.append(f"Alt+P peek OFF did not restore full hide: {peek_off_stat}")
+
+        # 4) Quick Bookmark (Alt+M) & Storage Verification
+        seek_video(cdp, 1.2)
+        cdp.pump(0.15)
+        dispatch_alt_shortcut(cdp, "m")
+        cdp.pump(0.3)
+        notes_store = p_cdp.eval_js(
+            "new Promise(r => chrome.storage.local.get({ lectureNotesByVideo: {} }, d => r(d.lectureNotesByVideo)))",
+            await_promise=True,
+        )
+        vid_entry = (notes_store or {}).get("hugo_e2e_test")
+        has_bm = bool(
+            vid_entry
+            and any(it.get("type") == "bookmark" and abs(it.get("timestamp", -1) - 1.2) <= 1.0 for it in vid_entry.get("items", []))
+        )
+        r3_report["alt_m_bookmark_saved"] = has_bm
+        if not has_bm:
+            failures.append(f"Alt+M did not save bookmark in lectureNotesByVideo: {notes_store}")
+
+        # 5) Popup Notes Tab: Add Note, Height Check, Seek, Export .md, Copy Markdown, Delete
+        seek_video(cdp, 3.6)
+        cdp.pump(0.15)
+        notes_ui = p_cdp.eval_js(
+            """(async () => {
+              document.querySelector('#tabNotesBtn').click();
+              await new Promise(r => setTimeout(r, 250));
+              const notesHeight = Math.max(
+                document.querySelector('.container').getBoundingClientRect().height,
+                document.body.scrollHeight
+              );
+              const input = document.querySelector('#noteInput');
+              input.value = 'Maxwell curl equation note';
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+              document.querySelector('#addNoteBtn').click();
+              await new Promise(r => setTimeout(r, 250));
+
+              const items = Array.from(document.querySelectorAll('.note-item'));
+              const timestamps = items.map(el => Number(el.dataset.timestamp));
+
+              // Click seek button on the newly added ~3.6s note
+              const noteItem = items.find(el => el.textContent.includes('Maxwell curl equation note'));
+              if (noteItem) {
+                noteItem.querySelector('.note-seek-btn').click();
+              }
+              await new Promise(r => setTimeout(r, 200));
+
+              // Export Markdown & Copy Markdown
+              let exportedMdText = null;
+              let exportedMdFilename = null;
+              const origCreate = URL.createObjectURL;
+              URL.createObjectURL = (b) => { window.__exportedBlob = b; return 'blob:hugo-test-md'; };
+              const origClick = HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click = function() { exportedMdFilename = this.download; };
+              document.querySelector('#exportMdBtn').click();
+              await new Promise(r => setTimeout(r, 150));
+              if (window.__exportedBlob) {
+                exportedMdText = await window.__exportedBlob.text();
+              }
+              URL.createObjectURL = origCreate;
+              HTMLAnchorElement.prototype.click = origClick;
+
+              document.querySelector('#copyMdBtn').click();
+              await new Promise(r => setTimeout(r, 150));
+              const copyMdFeedback = document.querySelector('#notesFeedback').textContent;
+
+              // Delete the added note and verify count drops by 1
+              const countBeforeDel = document.querySelectorAll('.note-item').length;
+              if (noteItem) {
+                noteItem.querySelector('.note-delete-btn').click();
+              }
+              await new Promise(r => setTimeout(r, 200));
+              const countAfterDel = document.querySelectorAll('.note-item').length;
+
+              return {
+                notesHeight: Math.round(notesHeight * 10) / 10,
+                itemCountBeforeDel: countBeforeDel,
+                itemCountAfterDel: countAfterDel,
+                timestamps,
+                exportedMdFilename,
+                exportedMdHasNote: Boolean(exportedMdText && exportedMdText.includes('Maxwell curl equation note')),
+                copiedTextHasNote: Boolean(window.__copiedText && window.__copiedText.includes('Maxwell curl equation note')),
+                copyMdFeedback
+              };
+            })()""",
+            await_promise=True,
+        )
+        r3_report["popup_notes_ui"] = notes_ui
+        if notes_ui["notesHeight"] >= 560:
+            failures.append(f"Notes popup height {notes_ui['notesHeight']}px exceeds 560px")
+        if notes_ui["itemCountBeforeDel"] < 2 or notes_ui["itemCountAfterDel"] != notes_ui["itemCountBeforeDel"] - 1:
+            failures.append(f"Notes CRUD count mismatch: {notes_ui}")
+        if notes_ui["timestamps"] != sorted(notes_ui["timestamps"]):
+            failures.append(f"Notes not sorted ascending by timestamp: {notes_ui['timestamps']}")
+        if not notes_ui["exportedMdFilename"].startswith("hugo-notes-") or not notes_ui["exportedMdHasNote"]:
+            failures.append(f"Markdown export invalid: {notes_ui}")
+        if not notes_ui["copiedTextHasNote"]:
+            failures.append(f"Copy Markdown did not copy expected text: {notes_ui}")
+
+        # Verify click-to-seek actually positioned the video at ~3.6s, then test SEEK_TO(2.0)
+        t_after_ui_seek = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
+        seek_res = send_tab_msg(p_cdp, {"type": "SEEK_TO", "time": 2.0})
+        cdp.pump(0.25)
+        cur_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
+        r3_report["seek_to"] = {
+            "ui_seek_time": round(float(t_after_ui_seek), 2),
+            "msg_res": seek_res,
+            "msg_seek_time": round(float(cur_t), 2),
+        }
+        if abs(float(t_after_ui_seek) - 3.6) > 0.5:
+            failures.append(f"Popup .note-seek-btn did not seek video to ~3.6s: got {t_after_ui_seek}")
+        if not seek_res or not seek_res.get("ok") or abs(float(cur_t) - 2.0) > 0.35:
+            failures.append(f"SEEK_TO 2.0 failed: res={seek_res}, currentTime={cur_t}")
+
+        # 6) Verify disabled-state snapshot handling
+        cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
+        cdp.pump(0.2)
+        dis_snap = send_tab_msg(p_cdp, {"type": "CAPTURE_BOARD"})
+        r3_report["disabled_snapshot_ok"] = dis_snap.get("ok") if dis_snap else None
+        if not dis_snap or dis_snap.get("ok") is not False:
+            failures.append(f"Expected CAPTURE_BOARD while disabled to return ok=false, got {dis_snap}")
+        cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
+        cdp.pump(0.2)
+
+        # Merge any popup console/runtime errors into main CDP lists
+        p_cdp.pump(0.1)
+        cdp.console_errors.extend(p_cdp.console_errors)
+        cdp.runtime_exceptions.extend(p_cdp.runtime_exceptions)
+    finally:
+        p_cdp.close()
+        cdp.call("Target.closeTarget", {"targetId": popup_tid})
+        cdp.pump(0.1)
+
+    report["r3"] = r3_report
+
+
+def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
     if (
         not FIXTURE_WEBM.is_file()
         or not FIXTURE_META.is_file()
@@ -662,7 +1014,6 @@ def run_e2e(baseline_mode: bool = False) -> int:
         if not ver or "webSocketDebuggerUrl" not in ver:
             raise RuntimeError("Chrome CDP /json/version did not respond")
 
-        # Load unpacked extension via browser-level CDP (required in Chrome 137+)
         browser_ws = websocket.create_connection(ver["webSocketDebuggerUrl"], timeout=15)
         browser_ws.send(json.dumps({
             "id": 1,
@@ -687,6 +1038,7 @@ def run_e2e(baseline_mode: bool = False) -> int:
         cdp.call("Runtime.enable")
         cdp.call("Log.enable")
         cdp.call("Page.enable")
+        cdp.call("Performance.enable")
         cdp.call("Target.setAutoAttach", {
             "autoAttach": True,
             "waitForDebuggerOnStart": False,
@@ -699,10 +1051,8 @@ def run_e2e(baseline_mode: bool = False) -> int:
             ]
         })
 
-        # Navigate to mocked YouTube watch page
         cdp.call("Page.navigate", {"url": "https://www.youtube.com/watch?v=hugo_e2e_test"})
 
-        # Wait for video ready + Hugo player button injected
         ready = False
         last_diag = None
         for _ in range(80):
@@ -724,22 +1074,12 @@ def run_e2e(baseline_mode: bool = False) -> int:
         if not ready:
             raise RuntimeError(f"Mock YouTube player / Hugo button did not become ready: {last_diag}, console={cdp.console_errors}, ex={cdp.runtime_exceptions}")
 
-        # Verify seekability at 0.8s before enabling
         duration = cdp.eval_js("document.querySelector('video.html5-main-video').duration", await_promise=False)
         report["video_duration"] = round(float(duration), 3)
 
-        cdp.eval_js("""new Promise((resolve) => {
-          const v = document.querySelector('video.html5-main-video');
-          v.pause();
-          const onSeeked = () => { v.removeEventListener('seeked', onSeeked); resolve(v.currentTime); };
-          v.addEventListener('seeked', onSeeked);
-          v.currentTime = 0.8;
-        })""")
-
-        # Enable Hugo by clicking .ytp-boardview-btn (default teacherOpacity = 0)
+        seek_video(cdp, 0.8)
         cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
 
-        # Wait for SEGMENTER_READY first
         seg_ready = False
         for _ in range(150):
             cdp.pump(0.1)
@@ -751,98 +1091,67 @@ def run_e2e(baseline_mode: bool = False) -> int:
             stats = cdp.eval_js("window.__hugoTestStats", await_promise=False)
             raise RuntimeError(f"Segmenter did not become ready in time: {stats}")
 
-        # Trigger seeked at 0.8s now that segmenter is ready, so paused Frame-1 segments
-        cdp.eval_js("""new Promise((resolve) => {
-          const v = document.querySelector('video.html5-main-video');
-          v.pause();
-          const onSeeked = () => { v.removeEventListener('seeked', onSeeked); resolve(v.currentTime); };
-          v.addEventListener('seeked', onSeeked);
-          v.currentTime = 0.8;
-        })""")
+        seek_and_wait_mask(cdp, 0.8)
 
-        # Wait for >= 1 MASK_RESULT messages
-        seg_ok = False
-        for _ in range(100):
-            cdp.pump(0.1)
-            stats = cdp.eval_js("window.__hugoTestStats", await_promise=False)
-            if stats["maskResultCount"] >= 1:
-                seg_ok = True
-                break
-        if not seg_ok:
-            stats = cdp.eval_js("window.__hugoTestStats", await_promise=False)
-            raise RuntimeError(f"Segmenter did not produce MASK_RESULT in time: {stats}")
-
-        # Trigger one more render via seek to apply the uploaded mask on paused frame
-        cdp.eval_js("""new Promise((resolve) => {
-          const v = document.querySelector('video.html5-main-video');
-          const onSeeked = () => { v.removeEventListener('seeked', onSeeked); resolve(v.currentTime); };
-          v.addEventListener('seeked', onSeeked);
-          v.currentTime = 0.82;
-        })""")
-        cdp.pump(0.3)
         stats = cdp.eval_js("window.__hugoTestStats", await_promise=False)
         report["max_mask_confidence"] = round(float(stats["maxMaskConf"]), 4)
         if stats["maxMaskConf"] <= 0.80:
             failures.append(f"MediaPipe mask confidence too low: {stats['maxMaskConf']:.3f} <= 0.80")
 
+        perf_start = {m["name"]: m["value"] for m in cdp.call("Performance.getMetrics").get("metrics", [])}
+        heap_start_mb = perf_start.get("JSHeapUsedSize", 0) / (1024 * 1024)
+
         prefix = "baseline" if baseline_mode else "e2e"
 
-        # 1) Stationary Frame-1 Check (t = 0.82s)
+        # 1) R1 Stationary Frame-1 Check (t = 0.82s)
         t_stat = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         stat_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_stationary.png")
         m_stat = find_nearest_meta(meta["frames"], t_stat)
-        stat_res = analyze_stationary_frame(
-            stat_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha
-        )
+        stat_res = analyze_stationary_frame(stat_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha)
         report["stationary"] = stat_res
         if stat_res["leak_pct"] > 0.2:
             failures.append(
                 f"Stationary hide artifact at t={t_stat:.2f}s: {stat_res['leak_pixels']} leaked px ({stat_res['leak_pct']}%), max_diff={stat_res['max_diff']}"
             )
 
-        # 2) Mid-Motion Leading/Trailing Edge Check (play from 1.4s -> ~2.4s)
-        cdp.eval_js("""new Promise((resolve) => {
-          const v = document.querySelector('video.html5-main-video');
-          const onSeeked = () => { v.removeEventListener('seeked', onSeeked); resolve(true); };
-          v.addEventListener('seeked', onSeeked);
-          v.currentTime = 1.4;
-        })""")
+        # 2) R1 Mid-Motion Leading/Trailing Edge Check (play from 1.4s -> ~2.3s)
+        seek_and_wait_mask(cdp, 1.4)
         cdp.eval_js("document.querySelector('video.html5-main-video').play()", await_promise=False)
 
-        mid_t = 0.0
-        for _ in range(80):
-            cdp.pump(0.05)
+        for _ in range(100):
+            cdp.pump(0.04)
             mid_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
-            if mid_t >= 2.35:
+            if mid_t >= 2.20:
                 break
-        # Capture mid-motion during live playback
         t_before = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         mid_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_mid_motion.png")
         t_after = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
-        m_mid = find_nearest_meta(meta["frames"], 0.5 * (t_before + t_after))
-        mid_res = analyze_hide_region(
-            mid_rgb, clean_board_rgb, m_mid, sprite_alpha, shadow_alpha
-        )
+        m_mid = find_nearest_meta(meta["frames"], min(t_after, t_before + 0.12))
+        mid_res = analyze_hide_region(mid_rgb, clean_board_rgb, m_mid, sprite_alpha, shadow_alpha)
         report["mid_motion"] = mid_res
         if mid_res["leak_pct"] > 0.35:
             failures.append(
                 f"Mid-motion hide artifact at t={t_before:.2f}..{t_after:.2f}s: {mid_res['leak_pixels']} leaked px ({mid_res['leak_pct']}%, shadow_only={mid_res['shadow_only_leak_pixels']}), max_diff={mid_res['max_diff']}"
             )
 
-        # 3) Post-Pass Check (let playback reach >= 4.4s)
-        for _ in range(100):
+        # 3) R1 Post-Pass Check (let playback reach >= 4.45s and wait for settled mask)
+        for _ in range(120):
             cdp.pump(0.05)
             post_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
             if post_t >= 4.45:
                 break
         cdp.eval_js("document.querySelector('video.html5-main-video').pause()", await_promise=False)
-        cdp.pump(0.25)
+        prev_post_c = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+        # Wait briefly for any in-flight or post-pause mask to finish
+        for _ in range(30):
+            cdp.pump(0.05)
+            if cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False) > prev_post_c:
+                cdp.pump(0.1)
+                break
         t_post = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         post_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_post_pass.png")
         m_post = find_nearest_meta(meta["frames"], t_post)
-        post_res = analyze_hide_region(
-            post_rgb, clean_board_rgb, m_post, sprite_alpha, shadow_alpha
-        )
+        post_res = analyze_hide_region(post_rgb, clean_board_rgb, m_post, sprite_alpha, shadow_alpha)
         left_res = analyze_left_board_preservation(post_rgb, clean_board_rgb)
         post_res.update(left_res)
         report["post_pass"] = post_res
@@ -855,28 +1164,68 @@ def run_e2e(baseline_mode: bool = False) -> int:
                 f"Left-side board equations corrupted after person walked away: MAE={post_res['left_board_mae']}"
             )
 
-        # 4) Latency & Memory Check
-        cdp.call("Performance.enable")
-        perf = cdp.call("Performance.getMetrics")
-        metrics_map = {m["name"]: m["value"] for m in perf.get("metrics", [])}
+        # 4) R2 Sustained Playback Benchmark (>= 180 video frames across looped playback) & Heap Bound
+        cdp.eval_js("""(() => {
+          const v = document.querySelector('video.html5-main-video');
+          v.loop = true;
+          v.currentTime = 0.0;
+          v.play();
+        })()""", await_promise=False)
+        t_bench_start = time.monotonic()
+        while time.monotonic() - t_bench_start < 6.2:
+            cdp.pump(0.1)
+        cdp.eval_js("""(() => {
+          const v = document.querySelector('video.html5-main-video');
+          v.pause();
+          v.loop = false;
+        })()""", await_promise=False)
+        cdp.pump(0.2)
+
+        perf_end = {m["name"]: m["value"] for m in cdp.call("Performance.getMetrics").get("metrics", [])}
+        heap_end_mb = perf_end.get("JSHeapUsedSize", 0) / (1024 * 1024)
+        heap_delta_mb = heap_end_mb - heap_start_mb
         stats_final = cdp.eval_js("window.__hugoTestStats", await_promise=False)
         mask_intervals = stats_final.get("maskTimes", [])
         avg_mask_ms = sum(mask_intervals) / len(mask_intervals) if mask_intervals else 0.0
         report["performance"] = {
             "mask_result_count": stats_final["maskResultCount"],
             "avg_mask_interval_ms": round(avg_mask_ms, 2),
-            "js_heap_mb": round(metrics_map.get("JSHeapUsedSize", 0) / (1024 * 1024), 2),
+            "js_heap_start_mb": round(heap_start_mb, 2),
+            "js_heap_end_mb": round(heap_end_mb, 2),
+            "js_heap_delta_mb": round(heap_delta_mb, 2),
         }
+        if heap_end_mb > 64.0 or heap_delta_mb > 16.0:
+            failures.append(f"JS heap exceeded bound during sustained playback: end={heap_end_mb:.2f}MB, delta={heap_delta_mb:.2f}MB")
 
-        # 5) Check popup.html opens with zero runtime/console errors
-        if ext_id:
-            popup_res = cdp.call("Target.createTarget", {"url": f"chrome-extension://{ext_id}/popup.html"})
-            popup_tid = popup_res["targetId"]
-            cdp.pump(0.5)
-            cdp.call("Target.closeTarget", {"targetId": popup_tid})
-            cdp.pump(0.1)
+        # 5) R2 Disable / Re-enable Lifecycle Check
+        seek_and_wait_mask(cdp, 0.82)
+        cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
+        cdp.pump(0.25)
+        disabled_rgb = capture_player_rgb(cdp)
+        dis_stat = analyze_stationary_frame(disabled_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha)
+        prev_c = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+        cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
+        for _ in range(100):
+            cdp.pump(0.08)
+            if cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False) > prev_c:
+                cdp.pump(0.12)
+                break
+        reenabled_rgb = capture_player_rgb(cdp)
+        reen_stat = analyze_stationary_frame(reenabled_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha)
+        report["lifecycle_toggle"] = {
+            "disabled_occluded_pixels": dis_stat["occluded_leak_pixels"],
+            "reenabled_leak_pct": reen_stat["leak_pct"],
+        }
+        if dis_stat["occluded_leak_pixels"] < 5000:
+            failures.append("Disabling Hugo did not reveal the original video lecturer")
+        if reen_stat["leak_pct"] > 0.25:
+            failures.append(f"Re-enabling Hugo failed to hide lecturer cleanly: {reen_stat}")
 
-        # 6) Console & Uncaught Exception Gate
+        # 6) R3 Student Lecture Features (Snapshot, Zoom/Pan, Peek, Bookmarks, Notes, Seek)
+        if not skip_r3:
+            run_r3_checks(cdp, dport, ext_id, meta, clean_board_rgb, sprite_alpha, shadow_alpha, failures, report)
+
+        # 7) Console & Uncaught Exception Gate
         report["console_errors"] = cdp.console_errors
         report["runtime_exceptions"] = cdp.runtime_exceptions
         report["segmenter_errors"] = stats_final.get("segErrorMessages", [])
@@ -908,9 +1257,10 @@ def run_e2e(baseline_mode: bool = False) -> int:
 
 def main():
     parser = argparse.ArgumentParser(description="Run Hugo Chrome E2E suite")
-    parser.add_argument("--baseline", action="store_true", help="Record baseline failures without failing exit code")
+    parser.add_argument("--baseline", action="store_true", help="Record diagnostic failures without failing exit code")
+    parser.add_argument("--r1-r2-only", action="store_true", help="Skip R3 student feature checks")
     args = parser.parse_args()
-    sys.exit(run_e2e(baseline_mode=args.baseline))
+    sys.exit(run_e2e(baseline_mode=args.baseline, skip_r3=args.r1_r2_only))
 
 
 if __name__ == "__main__":

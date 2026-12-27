@@ -25,8 +25,26 @@
   let toastEl = null;
   let toastTimer = null;
   let playerBtn = null;
+  let snapBtn = null;
   const boundVideos = new WeakSet();
   const boundCanvases = new WeakSet();
+  const boundPlayers = new WeakSet();
+
+  // R3 viewing & study state
+  let zoomLevel = 1.0;
+  let panX = 0.0;
+  let panY = 0.0;
+  let isPeeking = false;
+  let suppressNextClickUntil = 0;
+  const dragState = {
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    dragged: false,
+  };
 
   // WebGL2 state
   let gl = null;
@@ -48,6 +66,10 @@
   let inpaintFbo = null;
   let inpaintW = 0;
   let inpaintH = 0;
+  let snapshotTex = null;
+  let snapshotFbo = null;
+  let snapshotW = 0;
+  let snapshotH = 0;
   let cleanTex = [null, null];
   let cleanFbo = [null, null];
   let cleanIdx = 0;
@@ -124,6 +146,66 @@
     statusMessage = msg;
   }
 
+  function getVideoTitle() {
+    const selectors = [
+      "#above-the-fold h1.title",
+      "ytd-watch-metadata h1 yt-formatted-string",
+      "ytd-watch-metadata h1",
+      "h1.ytd-video-primary-info-renderer",
+      "h1.title",
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      const txt = el?.textContent?.trim();
+      if (txt) return txt;
+    }
+    return document.title.replace(/\s*-\s*YouTube\s*$/i, "").trim() || "YouTube Lecture";
+  }
+
+  function updateZoomClasses() {
+    if (!playerEl) return;
+    const zoomed = settings.enabled && zoomLevel > 1.0;
+    playerEl.classList.toggle("bv-zoomed", zoomed);
+    if (!zoomed) {
+      playerEl.classList.remove("bv-dragging");
+    }
+  }
+
+  function setZoomState(nextZoom, nextPanX = panX, nextPanY = panY) {
+    const utils = globalThis.HugoLectureUtils;
+    zoomLevel = utils ? utils.clampZoom(nextZoom) : Math.max(1.0, Math.min(3.0, Number(nextZoom) || 1.0));
+    if (utils) {
+      const clamped = utils.clampPan(nextPanX, nextPanY, zoomLevel);
+      panX = clamped.panX;
+      panY = clamped.panY;
+    } else {
+      const maxOff = Math.max(0, 0.5 - 0.5 / zoomLevel);
+      panX = Math.max(-maxOff, Math.min(maxOff, Number(nextPanX) || 0));
+      panY = Math.max(-maxOff, Math.min(maxOff, Number(nextPanY) || 0));
+    }
+    updateZoomClasses();
+    if (settings.enabled && gl && !gl.isContextLost() && texW > 0 && texH > 0) {
+      runCompositePass();
+    }
+  }
+
+  function resetZoomState() {
+    setZoomState(1.0, 0.0, 0.0);
+  }
+
+  function togglePeekState(explicitVal) {
+    if (!settings.enabled) {
+      isPeeking = false;
+      return false;
+    }
+    isPeeking = typeof explicitVal === "boolean" ? explicitVal : !isPeeking;
+    if (gl && !gl.isContextLost() && texW > 0 && texH > 0) {
+      runCompositePass();
+    }
+    showToast(isPeeking ? "Hugo: Peeking teacher" : "Hugo: Teacher hidden");
+    return isPeeking;
+  }
+
   function invalidateAndResetBoard(notify = false) {
     minValidFrameId = frameCounter + 1;
     pendingSegFrameId = 0;
@@ -163,14 +245,19 @@
     if (area !== "local") return;
     let enabledChanged = false;
     let maskOptionsChanged = false;
+    let opacityChanged = false;
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in settings) {
         settings[key] = newValue;
         if (key === "enabled") enabledChanged = true;
+        if (key === "teacherOpacity") opacityChanged = true;
         if (key === "maskExpansion" || key === "teacherOpacity") {
           maskOptionsChanged = true;
         }
       }
+    }
+    if (opacityChanged) {
+      isPeeking = false;
     }
     if (enabledChanged) {
       applyEnabledState();
@@ -192,6 +279,10 @@
         message: statusMessage,
         hasVideo: Boolean(videoEl && isVideoRoute()),
         settings,
+        zoom: zoomLevel,
+        panX,
+        panY,
+        isPeeking,
       });
       return true;
     }
@@ -202,8 +293,68 @@
     }
     if (msg.type === "TOGGLE_ENABLED") {
       const next = typeof msg.enabled === "boolean" ? msg.enabled : !settings.enabled;
-      chrome.storage.local.set({ enabled: next });
-      sendResponse({ enabled: next });
+      chrome.storage.local.set({ enabled: next }, () => {
+        sendResponse({ enabled: next, error: chrome.runtime.lastError?.message || null });
+      });
+      return true;
+    }
+    if (msg.type === "CAPTURE_BOARD") {
+      sendResponse(captureCleanBoardSnapshot());
+      return true;
+    }
+    if (msg.type === "SET_ZOOM") {
+      if (!settings.enabled) {
+        resetZoomState();
+        sendResponse({ ok: false, error: "Enable Hugo to adjust zoom.", zoom: 1.0, panX: 0, panY: 0 });
+        return true;
+      }
+      if (msg.reset) {
+        resetZoomState();
+      } else {
+        setZoomState(msg.zoom ?? zoomLevel, msg.panX ?? panX, msg.panY ?? panY);
+      }
+      sendResponse({ ok: true, zoom: zoomLevel, panX, panY });
+      return true;
+    }
+    if (msg.type === "TOGGLE_PEEK") {
+      if (!settings.enabled) {
+        sendResponse({ ok: false, isPeeking: false, error: "Enable Hugo to peek." });
+        return true;
+      }
+      const next = togglePeekState(typeof msg.peeking === "boolean" ? msg.peeking : undefined);
+      sendResponse({ ok: true, isPeeking: next });
+      return true;
+    }
+    if (msg.type === "GET_VIDEO_INFO") {
+      const url = location.href;
+      const videoId = globalThis.HugoLectureUtils
+        ? globalThis.HugoLectureUtils.extractVideoId(url)
+        : null;
+      sendResponse({
+        ok: Boolean(videoEl && isVideoRoute()),
+        videoId,
+        title: getVideoTitle(),
+        url,
+        currentTime: videoEl ? videoEl.currentTime : 0,
+        duration: videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0,
+        enabled: settings.enabled,
+        zoom: zoomLevel,
+        panX,
+        panY,
+        isPeeking,
+      });
+      return true;
+    }
+    if (msg.type === "SEEK_TO") {
+      if (!videoEl || !isVideoRoute()) {
+        sendResponse({ ok: false, error: "No active YouTube video." });
+        return true;
+      }
+      const rawTime = Number(msg.time ?? msg.timestamp);
+      const maxDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : Infinity;
+      const targetTime = Number.isFinite(rawTime) ? Math.max(0, Math.min(maxDur, rawTime)) : 0;
+      videoEl.currentTime = targetTime;
+      sendResponse({ ok: true, currentTime: videoEl.currentTime });
       return true;
     }
   });
@@ -435,6 +586,8 @@
     uniform int u_hasMask;
     uniform int u_holdActive;
     uniform vec2 u_texelSize;
+    uniform float u_zoom;
+    uniform vec2 u_pan;
     out vec4 fragColor;
 
     vec3 blurredHold(vec2 uv) {
@@ -448,24 +601,25 @@
     }
 
     void main() {
-      vec4 cur = texture(u_video, v_uv);
+      vec2 zUv = clamp((v_uv - 0.5) / max(1.0, u_zoom) + 0.5 + u_pan, 0.0, 1.0);
+      vec4 cur = texture(u_video, zUv);
 
       if (u_hasMask == 0) {
         if (u_teacherOpacity <= 0.001 && u_holdActive == 1) {
-          fragColor = vec4(blurredHold(v_uv), 1.0);
+          fragColor = vec4(blurredHold(zUv), 1.0);
         } else {
           fragColor = vec4(cur.rgb, 1.0);
         }
         return;
       }
 
-      vec4 clean = texture(u_clean, v_uv);
-      vec3 maskRgb = texture(u_mask, v_uv).rgb;
+      vec4 clean = texture(u_clean, zUv);
+      vec3 maskRgb = texture(u_mask, zUv).rgb;
       float mDilated = maskRgb.r;
       float mSoft = maskRgb.g;
       float mWide = maskRgb.b;
 
-      vec3 boardRgb = clean.a > 0.95 ? clean.rgb : texture(u_inpaint, v_uv).rgb;
+      vec3 boardRgb = clean.a > 0.95 ? clean.rgb : texture(u_inpaint, zUv).rgb;
 
       if (u_teacherOpacity <= 0.001) {
         float core = step(0.05, mDilated);
@@ -550,6 +704,10 @@
     inpaintFbo = null;
     inpaintW = 0;
     inpaintH = 0;
+    snapshotTex = null;
+    snapshotFbo = null;
+    snapshotW = 0;
+    snapshotH = 0;
     cleanTex = [null, null];
     cleanFbo = [null, null];
     cleanIdx = 0;
@@ -566,10 +724,12 @@
       if (maskTex) gl.deleteTexture(maskTex);
       if (pendingSegTex) gl.deleteTexture(pendingSegTex);
       if (inpaintTex) gl.deleteTexture(inpaintTex);
+      if (snapshotTex) gl.deleteTexture(snapshotTex);
       if (cleanTex[0]) gl.deleteTexture(cleanTex[0]);
       if (cleanTex[1]) gl.deleteTexture(cleanTex[1]);
       if (pendingSegFbo) gl.deleteFramebuffer(pendingSegFbo);
       if (inpaintFbo) gl.deleteFramebuffer(inpaintFbo);
+      if (snapshotFbo) gl.deleteFramebuffer(snapshotFbo);
       if (cleanFbo[0]) gl.deleteFramebuffer(cleanFbo[0]);
       if (cleanFbo[1]) gl.deleteFramebuffer(cleanFbo[1]);
       if (updateProgram) gl.deleteProgram(updateProgram);
@@ -620,6 +780,8 @@
       hasMask: gl.getUniformLocation(compositeProgram, "u_hasMask"),
       holdActive: gl.getUniformLocation(compositeProgram, "u_holdActive"),
       texelSize: gl.getUniformLocation(compositeProgram, "u_texelSize"),
+      zoom: gl.getUniformLocation(compositeProgram, "u_zoom"),
+      pan: gl.getUniformLocation(compositeProgram, "u_pan"),
     };
     blitUniformTex = gl.getUniformLocation(blitProgram, "u_tex");
     inpaintUniforms = {
@@ -779,19 +941,33 @@
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  function runCompositePass() {
+  function runCompositePass(overrideOpts) {
     if (!gl || gl.isContextLost() || !overlayCanvas || texW <= 0 || texH <= 0) return;
+
+    const opts = overrideOpts || {};
+    const targetFbo = opts.targetFbo !== undefined ? opts.targetFbo : null;
+    const viewportW = opts.viewportW !== undefined ? opts.viewportW : overlayCanvas.width;
+    const viewportH = opts.viewportH !== undefined ? opts.viewportH : overlayCanvas.height;
+    const effectiveOpacity =
+      opts.teacherOpacity !== undefined
+        ? opts.teacherOpacity
+        : isPeeking
+          ? 1.0
+          : settings.teacherOpacity / 100;
+    const effectiveZoom = opts.zoom !== undefined ? opts.zoom : zoomLevel;
+    const effectivePanX = opts.panX !== undefined ? opts.panX : panX;
+    const effectivePanY = opts.panY !== undefined ? opts.panY : panY;
 
     const holdActive =
       !hasMask &&
-      settings.teacherOpacity <= 0 &&
+      effectiveOpacity <= 0.001 &&
       performance.now() - noMaskSinceTime < NO_MASK_HOLD_TIMEOUT_MS
         ? 1
         : 0;
 
     gl.bindVertexArray(quadVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, overlayCanvas.width, overlayCanvas.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, viewportW, viewportH);
     gl.useProgram(compositeProgram);
 
     gl.activeTexture(gl.TEXTURE0);
@@ -810,13 +986,179 @@
     gl.bindTexture(gl.TEXTURE_2D, inpaintTex);
     gl.uniform1i(compositeUniforms.inpaint, 3);
 
-    gl.uniform1f(compositeUniforms.teacherOpacity, settings.teacherOpacity / 100);
+    gl.uniform1f(compositeUniforms.teacherOpacity, effectiveOpacity);
     gl.uniform1i(compositeUniforms.hasMask, hasMask ? 1 : 0);
     gl.uniform1i(compositeUniforms.holdActive, holdActive);
     gl.uniform2f(compositeUniforms.texelSize, 1.0 / texW, 1.0 / texH);
+    gl.uniform1f(compositeUniforms.zoom, effectiveZoom);
+    gl.uniform2f(compositeUniforms.pan, effectivePanX, effectivePanY);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
+    if (targetFbo !== null) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+  }
+
+  function ensureSnapshotBuffers(w, h) {
+    if (snapshotTex && snapshotFbo && snapshotW === w && snapshotH === h) return;
+    if (!snapshotTex) snapshotTex = createTexture(gl.LINEAR);
+    if (!snapshotFbo) snapshotFbo = gl.createFramebuffer();
+    snapshotW = w;
+    snapshotH = h;
+    gl.bindTexture(gl.TEXTURE_2D, snapshotTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, snapshotFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, snapshotTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  function captureCleanBoardSnapshot() {
+    if (!settings.enabled) {
+      return { ok: false, error: "Enable Hugo before capturing a clean board snapshot." };
+    }
+    if (statusState === "CORS_BLOCKED") {
+      return { ok: false, error: "Video stream blocks pixel access (DRM/CORS)." };
+    }
+    if (!videoEl || !isVideoRoute() || videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+      return { ok: false, error: "No active YouTube video frame ready." };
+    }
+    if (!gl || gl.isContextLost()) {
+      return { ok: false, error: "WebGL2 context unavailable." };
+    }
+
+    const aspect = videoEl.videoHeight / videoEl.videoWidth;
+    const targetW = Math.min(1920, videoEl.videoWidth);
+    const targetH = Math.max(1, Math.round(targetW * aspect));
+    ensureCleanBuffers(targetW, targetH);
+
+    // Ensure videoTex holds current video frame & check CORS pixel access
+    try {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, videoTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+      lastUploadedTime = videoEl.currentTime;
+      lastUploadedSrc = videoEl.currentSrc || videoEl.src || "";
+    } catch (err) {
+      if (err && err.name === "SecurityError") {
+        setStatus("CORS_BLOCKED", "Video stream blocks pixel access (DRM/CORS).");
+        return { ok: false, error: "Video stream blocks pixel access (DRM/CORS)." };
+      }
+      return { ok: false, error: err?.message || "Failed to capture video frame." };
+    }
+
+    ensureSnapshotBuffers(texW, texH);
+    runCompositePass({
+      targetFbo: snapshotFbo,
+      viewportW: texW,
+      viewportH: texH,
+      teacherOpacity: 0.0,
+      zoom: 1.0,
+      panX: 0.0,
+      panY: 0.0,
+    });
+
+    const rawPixels = new Uint8Array(texW * texH * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, snapshotFbo);
+    gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, rawPixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // Flip vertically from WebGL FBO coordinates into upright 2D canvas
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = texW;
+    outCanvas.height = texH;
+    const ctx = outCanvas.getContext("2d");
+    const imgData = ctx.createImageData(texW, texH);
+    const dst = imgData.data;
+    const rowBytes = texW * 4;
+    for (let y = 0; y < texH; y++) {
+      const srcOffset = (texH - 1 - y) * rowBytes;
+      const dstOffset = y * rowBytes;
+      dst.set(rawPixels.subarray(srcOffset, srcOffset + rowBytes), dstOffset);
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    let dataUrl;
+    try {
+      dataUrl = outCanvas.toDataURL("image/png");
+    } catch (err) {
+      return { ok: false, error: "CORS_BLOCKED: Unable to export snapshot." };
+    }
+
+    const utils = globalThis.HugoLectureUtils;
+    const rawId = utils ? utils.extractVideoId(location.href) : null;
+    const safeId = utils ? utils.sanitizeFilenamePart(rawId || "video", "video") : "video";
+    const ts = utils ? utils.formatTimestamp(videoEl.currentTime).replace(/:/g, "-") : "00-00";
+    const filename = `hugo-board-${safeId}-${ts}.png`;
+
+    return { ok: true, dataUrl, filename, width: texW, height: texH };
+  }
+
+  function downloadDataUrl(dataUrl, filename) {
+    try {
+      const parts = dataUrl.split(",");
+      const bin = atob(parts[1]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: "image/png" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch {
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  }
+
+  function handleSnapshotDownload() {
+    const res = captureCleanBoardSnapshot();
+    if (!res.ok) {
+      showToast(`Hugo: ${res.error}`);
+      return res;
+    }
+    downloadDataUrl(res.dataUrl, res.filename);
+    showToast("Hugo: Board snapshot saved");
+    return res;
+  }
+
+  function saveQuickBookmark() {
+    if (!videoEl || !isVideoRoute()) return;
+    const utils = globalThis.HugoLectureUtils;
+    if (!utils) return;
+    const url = location.href;
+    const videoId = utils.extractVideoId(url);
+    if (!videoId) {
+      showToast("Hugo: Open a YouTube video to bookmark");
+      return;
+    }
+    const timestamp = Math.max(0, Number(videoEl.currentTime) || 0);
+    const title = getVideoTitle();
+    chrome.storage.local.get({ lectureNotesByVideo: {} }, (stored) => {
+      if (chrome.runtime.lastError) return;
+      const item = utils.createNoteItem({ timestamp, type: "bookmark", text: "" });
+      const updated = utils.upsertVideoNotes(stored.lectureNotesByVideo || {}, {
+        videoId,
+        title,
+        url,
+        item,
+      });
+      chrome.storage.local.set({ lectureNotesByVideo: updated }, () => {
+        if (chrome.runtime.lastError) return;
+        showToast(`Hugo: Bookmarked ${utils.formatTimestamp(timestamp)}`);
+      });
+    });
   }
 
   function blitVideoToPendingSeg() {
@@ -985,44 +1327,157 @@
   function createPlayerButton() {
     const controls = playerEl?.querySelector(".ytp-right-controls") || document.querySelector(".ytp-right-controls");
     if (!controls) return;
+
+    const svgNS = "http://www.w3.org/2000/svg";
+
     const existing = controls.querySelector(".ytp-boardview-btn");
     if (existing) {
       playerBtn = existing;
-      updateButtonUI();
-      return;
+    } else {
+      const btn = document.createElement("button");
+      btn.className = "ytp-button ytp-boardview-btn";
+      btn.type = "button";
+      btn.title = "Hugo: Hide/Ghost Teacher (Alt+B)";
+      btn.setAttribute("aria-label", "Toggle Hugo");
+
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", "3");
+      rect.setAttribute("y", "4");
+      rect.setAttribute("width", "18");
+      rect.setAttribute("height", "13");
+      rect.setAttribute("rx", "2");
+
+      const path = document.createElementNS(svgNS, "path");
+      path.setAttribute("d", "M8 21h8M12 17v4M7 9h6M7 12h10");
+
+      svg.appendChild(rect);
+      svg.appendChild(path);
+      btn.appendChild(svg);
+
+      btn.addEventListener("click", () => {
+        chrome.storage.local.set({ enabled: !settings.enabled });
+      });
+
+      controls.insertBefore(btn, controls.firstChild);
+      playerBtn = btn;
     }
 
-    const btn = document.createElement("button");
-    btn.className = "ytp-button ytp-boardview-btn";
-    btn.type = "button";
-    btn.title = "Hugo: Hide/Ghost Teacher (Alt+B)";
-    btn.setAttribute("aria-label", "Toggle Hugo");
+    const existingSnap = controls.querySelector(".ytp-boardview-snap-btn");
+    if (existingSnap) {
+      snapBtn = existingSnap;
+    } else {
+      const sBtn = document.createElement("button");
+      sBtn.className = "ytp-button ytp-boardview-snap-btn";
+      sBtn.type = "button";
+      sBtn.title = "Hugo: Save Clean Board Snapshot (Alt+S)";
+      sBtn.setAttribute("aria-label", "Save clean board snapshot");
 
-    const svgNS = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
 
-    const rect = document.createElementNS(svgNS, "rect");
-    rect.setAttribute("x", "3");
-    rect.setAttribute("y", "4");
-    rect.setAttribute("width", "18");
-    rect.setAttribute("height", "13");
-    rect.setAttribute("rx", "2");
+      const body = document.createElementNS(svgNS, "path");
+      body.setAttribute("d", "M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z");
+      const lens = document.createElementNS(svgNS, "circle");
+      lens.setAttribute("cx", "12");
+      lens.setAttribute("cy", "13");
+      lens.setAttribute("r", "3.5");
 
-    const path = document.createElementNS(svgNS, "path");
-    path.setAttribute("d", "M8 21h8M12 17v4M7 9h6M7 12h10");
+      svg.appendChild(body);
+      svg.appendChild(lens);
+      sBtn.appendChild(svg);
 
-    svg.appendChild(rect);
-    svg.appendChild(path);
-    btn.appendChild(svg);
+      sBtn.addEventListener("click", () => {
+        handleSnapshotDownload();
+      });
 
-    btn.addEventListener("click", () => {
-      chrome.storage.local.set({ enabled: !settings.enabled });
+      controls.insertBefore(sBtn, playerBtn.nextSibling);
+      snapBtn = sBtn;
+    }
+
+    updateButtonUI();
+  }
+
+  function bindPlayerZoomPanHandlers(player) {
+    if (!player || boundPlayers.has(player)) return;
+    boundPlayers.add(player);
+
+    player.addEventListener("pointerdown", (e) => {
+      if (!settings.enabled || zoomLevel <= 1.0 || e.button !== 0) return;
+      if (e.target && e.target.closest(".ytp-chrome-bottom, .ytp-chrome-top, button, a, input")) {
+        return;
+      }
+      dragState.active = true;
+      dragState.pointerId = e.pointerId;
+      dragState.startX = e.clientX;
+      dragState.startY = e.clientY;
+      dragState.lastX = e.clientX;
+      dragState.lastY = e.clientY;
+      dragState.dragged = false;
     });
 
-    controls.insertBefore(btn, controls.firstChild);
-    playerBtn = btn;
-    updateButtonUI();
+    window.addEventListener("pointermove", (e) => {
+      if (!dragState.active || e.pointerId !== dragState.pointerId) return;
+      const totalDist = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+      if (!dragState.dragged && totalDist <= 5) return;
+
+      dragState.dragged = true;
+      player.classList.add("bv-dragging");
+
+      const dx = e.clientX - dragState.lastX;
+      const dy = e.clientY - dragState.lastY;
+      dragState.lastX = e.clientX;
+      dragState.lastY = e.clientY;
+
+      const rect = overlayCanvas?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const nextPanX = panX - dx / (rect.width * zoomLevel);
+        const nextPanY = panY + dy / (rect.height * zoomLevel);
+        setZoomState(zoomLevel, nextPanX, nextPanY);
+      }
+    });
+
+    const endDrag = (e) => {
+      if (!dragState.active) return;
+      if (e.pointerId !== undefined && e.pointerId !== dragState.pointerId) return;
+      if (dragState.dragged) {
+        suppressNextClickUntil = performance.now() + 250;
+      }
+      dragState.active = false;
+      dragState.pointerId = null;
+      dragState.dragged = false;
+      player.classList.remove("bv-dragging");
+    };
+
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+
+    player.addEventListener(
+      "click",
+      (e) => {
+        if (performance.now() < suppressNextClickUntil) {
+          suppressNextClickUntil = 0;
+          e.stopPropagation();
+          e.preventDefault();
+        }
+      },
+      true
+    );
+
+    player.addEventListener(
+      "wheel",
+      (e) => {
+        if (!settings.enabled || !isVideoRoute()) return;
+        if (!e.shiftKey && zoomLevel <= 1.0) return;
+        if (e.target && e.target.closest(".ytp-chrome-bottom, .ytp-chrome-top")) return;
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.25 : -0.25;
+        setZoomState(zoomLevel + delta, panX, panY);
+      },
+      { passive: false }
+    );
   }
 
   function updateButtonUI() {
@@ -1078,6 +1533,7 @@
     }
 
     createPlayerButton();
+    bindPlayerZoomPanHandlers(playerEl);
     syncOverlayBounds();
     applyEnabledState();
     return Boolean(player.querySelector(".ytp-right-controls"));
@@ -1101,6 +1557,7 @@
       ensureSegmenterIframe();
       overlayCanvas.classList.add("bv-active");
       syncOverlayBounds();
+      updateZoomClasses();
       noMaskSinceTime = performance.now();
       lastSegSendTime = 0;
 
@@ -1113,6 +1570,11 @@
       renderCurrentFrame(true);
       scheduleNextFrame();
     } else {
+      isPeeking = false;
+      zoomLevel = 1.0;
+      panX = 0.0;
+      panY = 0.0;
+      updateZoomClasses();
       overlayCanvas?.classList.remove("bv-active");
       stopLoop();
       setStatus("IDLE", "Paused");
@@ -1333,7 +1795,7 @@
     runCompositePass();
   }
 
-  // --- Keyboard shortcuts (Alt+B toggle, Alt+R reset board) ---
+  // --- Keyboard shortcuts (Alt+B/R/S/P/0/M) ---
 
   document.addEventListener("keydown", (e) => {
     if (e.repeat) return;
@@ -1347,6 +1809,19 @@
     } else if (e.code === "KeyR" && settings.enabled) {
       e.preventDefault();
       resetBoardMemory(true);
+    } else if (e.code === "KeyS" && settings.enabled) {
+      e.preventDefault();
+      handleSnapshotDownload();
+    } else if (e.code === "KeyP" && settings.enabled) {
+      e.preventDefault();
+      togglePeekState();
+    } else if ((e.code === "Digit0" || e.code === "Numpad0" || e.key === "0") && settings.enabled) {
+      e.preventDefault();
+      resetZoomState();
+      showToast("Hugo: Zoom reset (1.0x)");
+    } else if (e.code === "KeyM" && videoEl && isVideoRoute()) {
+      e.preventDefault();
+      saveQuickBookmark();
     }
   });
 

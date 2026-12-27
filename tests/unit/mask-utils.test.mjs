@@ -220,3 +220,50 @@ test("packMaskRgb returns Uint8Array(w*h*3) with [m_dilated, m_soft, m_wide] and
   assert.ok(res3.rgb instanceof Uint8Array);
   assert.equal(res3.rgb.length, w2 * h2 * 3);
 });
+
+test("packMaskRgb honors dilateMinConf and wideMinConf confidence thresholds", () => {
+  const w = 24;
+  const h = 16;
+  const raw = new Uint8Array(w * h);
+
+  // Low-confidence fringe pixel (50 < dilateMinConf=64) should be suppressed from m_dilated
+  raw[3 * w + 4] = 50;
+  // Mid-confidence pixel (100 >= dilateMinConf=64, < wideMinConf=140) should dilate into m_dilated
+  // but NOT expand via wideMinConf-filtered wideSeed (remains >= m_dilated only via clamp)
+  raw[8 * w + 10] = 100;
+  // High-confidence person core (220 >= wideMinConf=140) should dilate across wideRadius into m_wide
+  raw[8 * w + 18] = 220;
+
+  const scratch = {};
+  const res = maskUtils.packMaskRgb(
+    raw,
+    w,
+    h,
+    {
+      maskExpansion: 6,
+      isFullHide: true,
+      dilateMinConf: 64,
+      wideMinConf: 140,
+      wideRadius: 4,
+    },
+    scratch
+  );
+
+  // At low-confidence pixel (4, 3): suppressed in m_dilated and m_wide
+  const lowIdx = (3 * w + 4) * 3;
+  assert.equal(res.rgb[lowIdx], 0, "Expected conf < dilateMinConf to be suppressed in m_dilated");
+  assert.equal(res.rgb[lowIdx + 2], 0, "Expected conf < wideMinConf to be suppressed in m_wide");
+
+  // Neighbor of mid-confidence pixel (10, 8) -> (11, 8) should receive dilation from conf=100
+  const midNeighborIdx = (8 * w + 11) * 3;
+  assert.equal(res.rgb[midNeighborIdx], 100, "Expected conf >= dilateMinConf to dilate in m_dilated");
+  // Farther pixel (10, 12) distance 4 from (10, 8): outside dilateR=2 and suppressed in wideSeed (<140)
+  const midFarIdx = (12 * w + 10) * 3;
+  assert.equal(res.rgb[midFarIdx], 0);
+  assert.equal(res.rgb[midFarIdx + 2], 0, "Expected conf < wideMinConf not to expand wideRadius");
+
+  // Pixel distance 4 from high-confidence core (18, 8) -> (18, 12) MUST be covered by m_wide
+  const highWideIdx = (12 * w + 18) * 3;
+  assert.equal(res.rgb[highWideIdx], 0, "Outside dilateR=2");
+  assert.equal(res.rgb[highWideIdx + 2], 220, "Expected conf >= wideMinConf to dilate to wideRadius");
+});

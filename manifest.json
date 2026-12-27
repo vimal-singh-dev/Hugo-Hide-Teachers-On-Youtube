@@ -22,7 +22,7 @@
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*"],
-      "js": ["shared/mask-utils.js", "content.js"],
+      "js": ["shared/mask-utils.js", "shared/lecture-utils.js", "content.js"],
       "css": ["content.css"],
       "run_at": "document_idle"
     }

@@ -26,48 +26,118 @@
       <span id="statusText">Checking YouTube tab...</span>
     </div>
 
-    <section class="control-group">
-      <div class="control-header">
-        <label for="teacherOpacity">Teacher Visibility</label>
-        <span id="opacityValue" class="value-badge">0%</span>
-      </div>
-      <input type="range" id="teacherOpacity" min="0" max="100" step="5" value="0" />
-      <div class="presets">
-        <button type="button" class="preset-btn" data-opacity="0">Hide (0%)</button>
-        <button type="button" class="preset-btn" data-opacity="20">Ghost (20%)</button>
-        <button type="button" class="preset-btn" data-opacity="45">Faint (45%)</button>
-      </div>
-    </section>
+    <div class="tabs" role="tablist" aria-label="Hugo sections">
+      <button
+        type="button"
+        id="tabControlsBtn"
+        class="tab-btn active"
+        role="tab"
+        aria-selected="true"
+        data-tab="controls"
+      >Controls</button>
+      <button
+        type="button"
+        id="tabNotesBtn"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        data-tab="notes"
+      >Notes</button>
+    </div>
 
-    <section class="control-group">
-      <div class="control-header">
-        <label for="maskExpansion">Edge Margin</label>
-        <span id="expansionValue" class="value-badge">6 px</span>
+    <div id="controlsTab" class="tab-panel" data-panel="controls">
+      <section class="control-group">
+        <div class="control-header">
+          <label for="teacherOpacity">Teacher Visibility</label>
+          <span id="opacityValue" class="value-badge">0%</span>
+        </div>
+        <input type="range" id="teacherOpacity" min="0" max="100" step="5" value="0" />
+        <div class="presets">
+          <button type="button" class="preset-btn" data-opacity="0">Hide (0%)</button>
+          <button type="button" class="preset-btn" data-opacity="20">Ghost (20%)</button>
+          <button type="button" class="preset-btn" data-opacity="45">Faint (45%)</button>
+        </div>
+      </section>
+
+      <div class="compact-grid">
+        <section class="control-group compact-card">
+          <div class="control-header">
+            <label for="maskExpansion">Edge Margin</label>
+            <span id="expansionValue" class="value-badge">6 px</span>
+          </div>
+          <input type="range" id="maskExpansion" min="0" max="20" step="1" value="6" />
+        </section>
+
+        <section class="control-group compact-card">
+          <div class="control-header">
+            <label for="boardUpdateSpeed">Refresh Speed</label>
+            <span id="speedValue" class="value-badge">35%</span>
+          </div>
+          <input type="range" id="boardUpdateSpeed" min="5" max="100" step="5" value="35" />
+        </section>
       </div>
-      <input type="range" id="maskExpansion" min="0" max="20" step="1" value="6" />
-    </section>
 
-    <section class="control-group">
-      <div class="control-header">
-        <label for="boardUpdateSpeed">Board Refresh Speed</label>
-        <span id="speedValue" class="value-badge">35%</span>
+      <label class="checkbox-row">
+        <input type="checkbox" id="autoSceneReset" checked />
+        <span>Auto-reset on camera cuts / slides</span>
+      </label>
+
+      <section class="control-group tools-group">
+        <div class="tools-row">
+          <button type="button" id="captureBoardBtn" class="tool-btn" data-action="snapshot" title="Save clean board PNG (Alt+S)">Snapshot</button>
+          <button type="button" id="copyBoardBtn" class="tool-btn" data-action="copy-board" title="Copy clean board PNG to clipboard">Copy Image</button>
+        </div>
+        <div class="tools-row zoom-row">
+          <button type="button" id="zoomOutBtn" class="tool-btn compact" data-action="zoom-out" title="Zoom out">-</button>
+          <span id="zoomValue" class="value-badge zoom-badge">1.0x</span>
+          <button type="button" id="zoomInBtn" class="tool-btn compact" data-action="zoom-in" title="Zoom in">+</button>
+          <button type="button" id="zoomResetBtn" class="tool-btn" data-action="zoom-reset" title="Reset zoom (Alt+0)">Reset</button>
+          <button type="button" id="peekBtn" class="tool-btn" data-action="toggle-peek" title="Quick peek teacher (Alt+P)">Peek</button>
+        </div>
+        <div id="controlsFeedback" class="feedback-line" aria-live="polite"></div>
+      </section>
+
+      <div class="actions">
+        <button type="button" id="resetBoardBtn" class="btn-secondary">Reset Board Memory (Alt+R)</button>
       </div>
-      <input type="range" id="boardUpdateSpeed" min="5" max="100" step="5" value="35" />
-    </section>
+    </div>
 
-    <label class="checkbox-row">
-      <input type="checkbox" id="autoSceneReset" checked />
-      <span>Auto-reset on camera cuts / slides</span>
-    </label>
+    <div id="notesTab" class="tab-panel" data-panel="notes" hidden>
+      <div class="notes-meta">
+        <span id="notesVideoTitle" class="notes-title">No YouTube video detected</span>
+        <span id="notesLiveTime" class="value-badge">00:00</span>
+      </div>
 
-    <div class="actions">
-      <button type="button" id="resetBoardBtn" class="btn-secondary">Reset Board Memory (Alt+R)</button>
+      <section class="control-group notes-composer">
+        <textarea
+          id="noteInput"
+          rows="2"
+          maxlength="1000"
+          placeholder="Write a timestamped lecture note..."
+        ></textarea>
+        <div class="tools-row">
+          <button type="button" id="addNoteBtn" class="tool-btn primary" data-action="add-note">Add Note</button>
+          <button type="button" id="quickBookmarkBtn" class="tool-btn" data-action="add-bookmark" title="Bookmark current time (Alt+M)">Quick Bookmark</button>
+        </div>
+      </section>
+
+      <div id="notesListWrap" class="notes-list-wrap">
+        <div id="notesEmpty" class="notes-empty">No notes or bookmarks for this video yet.</div>
+        <div id="notesList" class="notes-list"></div>
+      </div>
+
+      <div class="tools-row">
+        <button type="button" id="exportMdBtn" class="tool-btn" data-action="export-md">Export .md</button>
+        <button type="button" id="copyMdBtn" class="tool-btn" data-action="copy-md">Copy Markdown</button>
+      </div>
+      <div id="notesFeedback" class="feedback-line" aria-live="polite"></div>
     </div>
 
     <footer class="footer">
-      <span>Shortcut: <code>Alt+B</code> toggle &middot; <code>Alt+R</code> reset</span>
+      <span><code>Alt+B</code> toggle &middot; <code>Alt+S</code> snap &middot; <code>Alt+P</code> peek &middot; <code>Alt+M</code> mark</span>
     </footer>
   </div>
+  <script src="shared/lecture-utils.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -9,7 +9,16 @@
   display: block;
 }
 
-.ytp-boardview-btn {
+#movie_player.bv-zoomed .html5-video-container {
+  cursor: grab;
+}
+
+#movie_player.bv-zoomed.bv-dragging .html5-video-container {
+  cursor: grabbing;
+}
+
+.ytp-boardview-btn,
+.ytp-boardview-snap-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -17,7 +26,8 @@
   vertical-align: top;
 }
 
-.ytp-boardview-btn svg {
+.ytp-boardview-btn svg,
+.ytp-boardview-snap-btn svg {
   width: 22px;
   height: 22px;
   fill: none;
@@ -29,7 +39,8 @@
   transition: opacity 0.15s ease, transform 0.15s ease;
 }
 
-.ytp-boardview-btn:hover svg {
+.ytp-boardview-btn:hover svg,
+.ytp-boardview-snap-btn:hover svg {
   opacity: 1;
 }
 
