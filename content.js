@@ -107,6 +107,8 @@
   let lastSegSendTime = 0;
   let segSendTimestamp = 0;
   let segLatencyMs = 0;
+  let lastSegRoundTripMs = 0;
+  let currentSegIntervalMs = 40;
   const maskScratch = {};
 
   // Scheduling & lifecycle handles
@@ -853,8 +855,9 @@
       width,
       isFullHide
     );
-    const baseShadow = Math.max(12, Math.round(13 * scale));
-    const lagPad = Math.min(22, Math.round((segLatencyMs / 1000) * 115 * scale));
+    const baseShadow = Math.max(11, Math.round(12 * scale));
+    const effectiveLagMs = Math.max(segLatencyMs, lastSegRoundTripMs, currentSegIntervalMs);
+    const lagPad = Math.min(24, Math.round((effectiveLagMs / 1000) * 120 * scale));
     const wideRadius = radii.dilateR + baseShadow + lagPad;
     const packed = globalThis.HugoMaskUtils.packMaskRgb(
       rawMask,
@@ -865,7 +868,7 @@
         isFullHide,
         dilateMinConf: isFullHide ? 64 : 0,
         wideRadius,
-        wideMinConf: 140,
+        wideMinConf: 112,
       },
       maskScratch
     );
@@ -1211,13 +1214,21 @@
     lastSegSendTime = 0;
     segSendTimestamp = 0;
     segLatencyMs = 0;
+    lastSegRoundTripMs = 0;
+    currentSegIntervalMs = 40;
     prevSceneData = null;
 
     destroyWebGLResources();
 
-    if (removeCanvas && overlayCanvas) {
-      overlayCanvas.remove();
-      overlayCanvas = null;
+    if (removeCanvas) {
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      if (overlayCanvas) {
+        overlayCanvas.remove();
+        overlayCanvas = null;
+      }
     }
   }
 
@@ -1255,10 +1266,19 @@
 
       if (segSendTimestamp > 0) {
         const rtt = performance.now() - segSendTimestamp;
+        lastSegRoundTripMs = rtt;
         segLatencyMs = segLatencyMs > 0 ? segLatencyMs * 0.7 + rtt * 0.3 : rtt;
       }
 
-      if (!settings.enabled || !gl || gl.isContextLost() || !mask || width <= 0 || height <= 0) {
+      if (
+        !settings.enabled ||
+        !gl ||
+        gl.isContextLost() ||
+        !mask ||
+        !mask.length ||
+        width <= 0 ||
+        height <= 0
+      ) {
         return;
       }
 
@@ -1748,6 +1768,7 @@
     if (runSegmentation && segReady && !segInFlight) {
       const now = performance.now();
       const segInterval = segLatencyMs > 45 ? Math.min(80, Math.round(segLatencyMs * 1.35)) : 40;
+      currentSegIntervalMs = segInterval;
       if (lastSegSendTime === 0 || now - lastSegSendTime >= segInterval) {
         const sendId = ++frameCounter;
         pendingSegFrameId = sendId;

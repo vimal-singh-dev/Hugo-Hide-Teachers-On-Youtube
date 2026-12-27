@@ -119,6 +119,12 @@ window.addEventListener("message", async (event) => {
     const masks = result?.confidenceMasks;
     if (!masks || masks.length === 0) {
       result?.close?.();
+      const empty = new Uint8Array(0);
+      event.source?.postMessage(
+        { type: "MASK_RESULT", id, width: 0, height: 0, mask: empty },
+        ALLOWED_ORIGIN,
+        [empty.buffer]
+      );
       return;
     }
 

@@ -156,9 +156,11 @@ def build_mock_youtube_html(video_url: str) -> str:
       segReadyCount: 0,
       segErrorMessages: [],
       maskResultCount: 0,
+      lastMaskId: 0,
       maxMaskConf: 0,
       lastMaskMax: 0,
       maskTimes: [],
+      maskRecvTimestamps: [],
       lastMaskRecvTs: 0,
       videoClicks: 0,
       renderedFrames: 0,
@@ -173,6 +175,7 @@ def build_mock_youtube_html(video_url: str) -> str:
       }} else if (d.type === "MASK_RESULT" && d.mask) {{
         const s = window.__hugoTestStats;
         s.maskResultCount++;
+        s.lastMaskId = d.id || 0;
         let mx = 0;
         const arr = d.mask;
         for (let i = 0; i < arr.length; i++) {{
@@ -186,6 +189,7 @@ def build_mock_youtube_html(video_url: str) -> str:
           s.maskTimes.push(now - s.lastMaskRecvTs);
         }}
         s.lastMaskRecvTs = now;
+        s.maskRecvTimestamps.push(now);
       }}
     }});
     const vid = document.querySelector("video.html5-main-video");
@@ -480,6 +484,7 @@ def analyze_hide_region(
     shadow_alpha: np.ndarray,
     margin: int = 12,
     diff_threshold: int = 24,
+    previously_unseen_mask: np.ndarray | None = None,
 ) -> dict:
     h, w, _ = clean_board_rgb.shape
     person_box = frame_meta["person_box"]
@@ -490,6 +495,7 @@ def analyze_hide_region(
     y1 = min(TRAY_GUARD_Y, max(person_box[3], shadow_box[3]) + margin)
 
     p_mask_full, s_mask_full = build_frame_masks(frame_meta, sprite_alpha, shadow_alpha, w, h)
+    occ_roi = (p_mask_full | s_mask_full)[y0:y1, x0:x1]
     shadow_only_roi = (s_mask_full & (~p_mask_full))[y0:y1, x0:x1]
 
     cap_roi = captured_rgb[y0:y1, x0:x1].astype(np.int16)
@@ -501,6 +507,19 @@ def analyze_hide_region(
 
     leak_mask = whiteboard_mask & (max_channel_diff > diff_threshold)
     shadow_leak_mask = whiteboard_mask & shadow_only_roi & (max_channel_diff > diff_threshold)
+
+    # Revealed equation pixels inside ROI (dark marker strokes outside active person+shadow mask
+    # and excluding any region that was never unoccluded prior to this frame)
+    unseen_roi = (
+        previously_unseen_mask[y0:y1, x0:x1]
+        if previously_unseen_mask is not None
+        else np.zeros_like(occ_roi, dtype=bool)
+    )
+    unoccluded_eq_mask = (~occ_roi) & (~unseen_roi) & (np.min(cln_roi, axis=2) < 200)
+    eq_count = int(np.sum(unoccluded_eq_mask))
+    revealed_eq_mae = (
+        float(np.mean(abs_diff[unoccluded_eq_mask])) if eq_count > 0 else 0.0
+    )
 
     wb_count = int(np.sum(whiteboard_mask))
     leak_count = int(np.sum(leak_mask))
@@ -517,6 +536,8 @@ def analyze_hide_region(
         "leak_pct": round(leak_pct, 3),
         "max_diff": max_diff,
         "mean_diff": round(mean_diff, 2),
+        "revealed_eq_pixels": eq_count,
+        "revealed_eq_mae": round(revealed_eq_mae, 2),
     }
 
 
@@ -586,28 +607,57 @@ def dispatch_click(cdp: CDPClient, x: int, y: int):
     )
 
 
-def seek_video(cdp: CDPClient, t_sec: float):
-    cdp.eval_js(
-        f"""new Promise((resolve) => {{
-          const v = document.querySelector('video.html5-main-video');
-          const onSeeked = () => {{ v.removeEventListener('seeked', onSeeked); resolve(v.currentTime); }};
-          v.addEventListener('seeked', onSeeked);
-          v.currentTime = {t_sec};
-        }})"""
+def seek_video(cdp: CDPClient, t_sec: float) -> float:
+    return float(
+        cdp.eval_js(
+            f"""new Promise((resolve) => {{
+              const v = document.querySelector('video.html5-main-video');
+              const onSeeked = () => {{
+                v.removeEventListener('seeked', onSeeked);
+                resolve(performance.now());
+              }};
+              v.addEventListener('seeked', onSeeked);
+              v.currentTime = {t_sec};
+            }})"""
+        )
     )
 
 
 def seek_and_wait_mask(cdp: CDPClient, t_sec: float, timeout_s: float = 10.0):
-    prev_count = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
-    seek_video(cdp, t_sec)
+    """
+    Seek video to t_sec and wait deterministically for a post-seek MASK_RESULT,
+    ignoring any stale in-flight pre-seek MASK_RESULT that content.js discards.
+    """
+    # Let any just-sent pre-seek mask settle before issuing seeked
+    cdp.pump(0.05)
+    start_count = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+    seek_done_ts = seek_video(cdp, t_sec)
+
+    # Wait until a MASK_RESULT arrives at least 35ms after seeked resolved
     deadline = time.monotonic() + timeout_s
+    first_post_ts = None
     while time.monotonic() < deadline:
-        cdp.pump(0.08)
+        cdp.pump(0.06)
+        st = cdp.eval_js(
+            "({ count: window.__hugoTestStats.maskResultCount, times: window.__hugoTestStats.maskRecvTimestamps })",
+            await_promise=False,
+        )
+        post_times = [ts for ts in st["times"][start_count:] if ts - seek_done_ts >= 35.0]
+        if post_times:
+            first_post_ts = post_times[-1]
+            break
+    if first_post_ts is None:
+        raise RuntimeError(f"Timed out waiting for post-seek MASK_RESULT after seek({t_sec})")
+
+    # Drain any second MASK_RESULT if an in-flight pre-seek frame completed after +35ms
+    count_after_first = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
+    drain_deadline = time.monotonic() + 0.25
+    while time.monotonic() < drain_deadline:
+        cdp.pump(0.05)
         cur_count = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
-        if cur_count > prev_count:
-            cdp.pump(0.1)
-            return
-    raise RuntimeError(f"Timed out waiting for MASK_RESULT after seek({t_sec})")
+        if cur_count > count_after_first:
+            break
+    cdp.pump(0.12)
 
 
 def open_popup_session(cdp: CDPClient, dport: int, ext_id: str) -> tuple[str, CDPClient]:
@@ -1080,6 +1130,7 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         seek_video(cdp, 0.8)
         cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
 
+        # Wait for SEGMENTER_READY and drain its initial MASK_RESULT before seeking
         seg_ready = False
         for _ in range(150):
             cdp.pump(0.1)
@@ -1090,6 +1141,12 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         if not seg_ready:
             stats = cdp.eval_js("window.__hugoTestStats", await_promise=False)
             raise RuntimeError(f"Segmenter did not become ready in time: {stats}")
+
+        for _ in range(80):
+            cdp.pump(0.08)
+            if cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False) >= 1:
+                cdp.pump(0.1)
+                break
 
         seek_and_wait_mask(cdp, 0.8)
 
@@ -1114,39 +1171,53 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
                 f"Stationary hide artifact at t={t_stat:.2f}s: {stat_res['leak_pixels']} leaked px ({stat_res['leak_pct']}%), max_diff={stat_res['max_diff']}"
             )
 
-        # 2) R1 Mid-Motion Leading/Trailing Edge Check (play from 1.4s -> ~2.3s)
-        seek_and_wait_mask(cdp, 1.4)
+        # 2) R1 Mid-Motion Leading/Trailing Edge Check (continue live playback from 0.8s -> ~2.35s
+        #    so cleanTex observes center/right board naturally before walk begins at 1.5s)
         cdp.eval_js("document.querySelector('video.html5-main-video').play()", await_promise=False)
 
-        for _ in range(100):
+        for _ in range(140):
             cdp.pump(0.04)
             mid_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
-            if mid_t >= 2.20:
+            if mid_t >= 2.35:
                 break
         t_before = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         mid_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_mid_motion.png")
         t_after = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         m_mid = find_nearest_meta(meta["frames"], min(t_after, t_before + 0.12))
-        mid_res = analyze_hide_region(mid_rgb, clean_board_rgb, m_mid, sprite_alpha, shadow_alpha)
+        # Pixels x < 310 were inside stationary t=0.8s person+m_wide zone before walk cleared them
+        mid_unseen = np.zeros((clean_board_rgb.shape[0], clean_board_rgb.shape[1]), dtype=bool)
+        mid_unseen[:, :310] = True
+        mid_res = analyze_hide_region(
+            mid_rgb,
+            clean_board_rgb,
+            m_mid,
+            sprite_alpha,
+            shadow_alpha,
+            previously_unseen_mask=mid_unseen,
+        )
         report["mid_motion"] = mid_res
         if mid_res["leak_pct"] > 0.35:
             failures.append(
                 f"Mid-motion hide artifact at t={t_before:.2f}..{t_after:.2f}s: {mid_res['leak_pixels']} leaked px ({mid_res['leak_pct']}%, shadow_only={mid_res['shadow_only_leak_pixels']}), max_diff={mid_res['max_diff']}"
             )
+        if mid_res["revealed_eq_pixels"] > 0 and mid_res["revealed_eq_mae"] > 25.0:
+            failures.append(
+                f"Mid-motion revealed equations degraded: eq_px={mid_res['revealed_eq_pixels']}, mae={mid_res['revealed_eq_mae']}"
+            )
 
-        # 3) R1 Post-Pass Check (let playback reach >= 4.45s and wait for settled mask)
+        # 3) R1 Post-Pass Check (let playback reach >= 4.45s, pause, drain in-flight mask)
         for _ in range(120):
             cdp.pump(0.05)
             post_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
             if post_t >= 4.45:
                 break
         cdp.eval_js("document.querySelector('video.html5-main-video').pause()", await_promise=False)
+        cdp.pump(0.05)
         prev_post_c = cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False)
-        # Wait briefly for any in-flight or post-pause mask to finish
-        for _ in range(30):
+        for _ in range(25):
             cdp.pump(0.05)
             if cdp.eval_js("window.__hugoTestStats.maskResultCount", await_promise=False) > prev_post_c:
-                cdp.pump(0.1)
+                cdp.pump(0.2)
                 break
         t_post = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
         post_rgb = capture_player_rgb(cdp, ARTIFACTS_DIR / f"{prefix}_post_pass.png")
@@ -1158,6 +1229,10 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         if post_res["leak_pct"] > 0.25:
             failures.append(
                 f"Post-pass hide artifact at t={t_post:.2f}s: {post_res['leak_pixels']} leaked px ({post_res['leak_pct']}%, shadow_only={post_res['shadow_only_leak_pixels']}), max_diff={post_res['max_diff']}"
+            )
+        if post_res["revealed_eq_pixels"] > 0 and post_res["revealed_eq_mae"] > 25.0:
+            failures.append(
+                f"Post-pass revealed equations degraded: eq_px={post_res['revealed_eq_pixels']}, mae={post_res['revealed_eq_mae']}"
             )
         if post_res["left_board_mae"] > 10.0:
             failures.append(
