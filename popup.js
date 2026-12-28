@@ -7,6 +7,10 @@
     maskExpansion: 6,
     boardUpdateSpeed: 0.35,
     autoSceneReset: true,
+    autoPaceEnabled: false,
+    autoPaceFastRate: 1.75,
+    aiProvider: "gemini",
+    aiApiKey: "",
   };
 
   const utils = globalThis.HugoLectureUtils;
@@ -19,17 +23,22 @@
   const boardUpdateSpeed = document.getElementById("boardUpdateSpeed");
   const speedValue = document.getElementById("speedValue");
   const autoSceneReset = document.getElementById("autoSceneReset");
+  const autoPaceEnabled = document.getElementById("autoPaceEnabled");
+  const autoPaceFastRate = document.getElementById("autoPaceFastRate");
   const resetBoardBtn = document.getElementById("resetBoardBtn");
   const statusBar = document.getElementById("statusBar");
   const statusText = document.getElementById("statusText");
 
   const tabControlsBtn = document.getElementById("tabControlsBtn");
   const tabNotesBtn = document.getElementById("tabNotesBtn");
+  const tabTimelineBtn = document.getElementById("tabTimelineBtn");
   const controlsTab = document.getElementById("controlsTab");
   const notesTab = document.getElementById("notesTab");
+  const timelineTab = document.getElementById("timelineTab");
 
   const captureBoardBtn = document.getElementById("captureBoardBtn");
   const copyBoardBtn = document.getElementById("copyBoardBtn");
+  const boxExplainBtn = document.getElementById("boxExplainBtn");
   const zoomOutBtn = document.getElementById("zoomOutBtn");
   const zoomInBtn = document.getElementById("zoomInBtn");
   const zoomResetBtn = document.getElementById("zoomResetBtn");
@@ -47,6 +56,15 @@
   const exportMdBtn = document.getElementById("exportMdBtn");
   const copyMdBtn = document.getElementById("copyMdBtn");
   const notesFeedback = document.getElementById("notesFeedback");
+
+  const captureTimelineBtn = document.getElementById("captureTimelineBtn");
+  const clearTimelineBtn = document.getElementById("clearTimelineBtn");
+  const timelineEmpty = document.getElementById("timelineEmpty");
+  const timelineGrid = document.getElementById("timelineGrid");
+  const aiProviderSelect = document.getElementById("aiProviderSelect");
+  const aiApiKeyInput = document.getElementById("aiApiKeyInput");
+  const saveAiKeyBtn = document.getElementById("saveAiKeyBtn");
+  const timelineFeedback = document.getElementById("timelineFeedback");
 
   let currentZoom = 1.0;
   let currentIsPeeking = false;
@@ -77,6 +95,10 @@
     boardUpdateSpeed.value = speedPct;
     speedValue.textContent = `${speedPct}%`;
     autoSceneReset.checked = Boolean(s.autoSceneReset);
+    if (autoPaceEnabled) autoPaceEnabled.checked = Boolean(s.autoPaceEnabled);
+    if (autoPaceFastRate) autoPaceFastRate.value = String(s.autoPaceFastRate || 1.75);
+    if (aiProviderSelect) aiProviderSelect.value = s.aiProvider || "gemini";
+    if (aiApiKeyInput) aiApiKeyInput.value = s.aiApiKey || "";
   }
 
   function renderZoomAndPeek(zoom, peeking) {
@@ -297,23 +319,71 @@
     }
   }
 
-  function switchTab(tabName) {
-    activeTabName = tabName === "notes" ? "notes" : "controls";
-    const isNotes = activeTabName === "notes";
+  function renderTimelineGrid(entries) {
+    if (!timelineGrid || !timelineEmpty) return;
+    timelineGrid.innerHTML = "";
+    if (!Array.isArray(entries) || entries.length === 0) {
+      timelineEmpty.hidden = false;
+      return;
+    }
+    timelineEmpty.hidden = true;
+    for (const item of entries) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "timeline-card";
+      btn.title = `Jump to ${item.label}`;
 
-    tabControlsBtn.classList.toggle("active", !isNotes);
-    tabControlsBtn.setAttribute("aria-selected", String(!isNotes));
+      const img = document.createElement("img");
+      img.src = item.dataUrl;
+      img.alt = `Board at ${item.label}`;
+
+      const badge = document.createElement("span");
+      badge.className = "timeline-badge";
+      badge.textContent = item.label;
+
+      btn.append(img, badge);
+      btn.addEventListener("click", async () => {
+        const tab = await getActiveYouTubeTab();
+        await sendTabMessage(tab?.id, { type: "SEEK_TO", time: item.time });
+        setFeedback(timelineFeedback, `Jumped to ${item.label}`, "ok");
+      });
+      timelineGrid.appendChild(btn);
+    }
+  }
+
+  async function refreshTimelinePanel() {
+    const tab = await getActiveYouTubeTab();
+    const res = await sendTabMessage(tab?.id, { type: "GET_BOARD_TIMELINE" });
+    renderTimelineGrid(res?.entries || []);
+  }
+
+  function switchTab(tabName) {
+    activeTabName =
+      tabName === "notes" ? "notes" : tabName === "timeline" ? "timeline" : "controls";
+    const isControls = activeTabName === "controls";
+    const isNotes = activeTabName === "notes";
+    const isTimeline = activeTabName === "timeline";
+
+    tabControlsBtn.classList.toggle("active", isControls);
+    tabControlsBtn.setAttribute("aria-selected", String(isControls));
     tabNotesBtn.classList.toggle("active", isNotes);
     tabNotesBtn.setAttribute("aria-selected", String(isNotes));
+    if (tabTimelineBtn) {
+      tabTimelineBtn.classList.toggle("active", isTimeline);
+      tabTimelineBtn.setAttribute("aria-selected", String(isTimeline));
+    }
 
-    controlsTab.hidden = isNotes;
+    controlsTab.hidden = !isControls;
     notesTab.hidden = !isNotes;
+    if (timelineTab) timelineTab.hidden = !isTimeline;
 
     clearInterval(liveTimer);
     liveTimer = null;
     if (isNotes) {
       refreshVideoInfo();
       liveTimer = setInterval(refreshVideoInfo, 1000);
+    } else if (isTimeline) {
+      refreshTimelinePanel();
     }
   }
 
@@ -351,6 +421,9 @@
 
   tabControlsBtn.addEventListener("click", () => switchTab("controls"));
   tabNotesBtn.addEventListener("click", () => switchTab("notes"));
+  if (tabTimelineBtn) {
+    tabTimelineBtn.addEventListener("click", () => switchTab("timeline"));
+  }
 
   // --- Controls tab listeners ---
 
@@ -424,6 +497,63 @@
       setFeedback(controlsFeedback, err?.message || "Clipboard copy unavailable", "err");
     }
   });
+
+  if (autoPaceEnabled) {
+    autoPaceEnabled.addEventListener("change", () => {
+      savePartial({ autoPaceEnabled: autoPaceEnabled.checked });
+    });
+  }
+
+  if (autoPaceFastRate) {
+    autoPaceFastRate.addEventListener("change", () => {
+      savePartial({ autoPaceFastRate: Number(autoPaceFastRate.value) || 1.75 });
+    });
+  }
+
+  if (boxExplainBtn) {
+    boxExplainBtn.addEventListener("click", async () => {
+      const tab = await getActiveYouTubeTab();
+      const res = await sendTabMessage(tab?.id, { type: "START_BOX_EXPLAIN" });
+      if (!res?.ok) {
+        setFeedback(controlsFeedback, res?.error || "Enable Hugo first.", "err");
+        return;
+      }
+      window.close();
+    });
+  }
+
+  if (captureTimelineBtn) {
+    captureTimelineBtn.addEventListener("click", async () => {
+      const tab = await getActiveYouTubeTab();
+      const res = await sendTabMessage(tab?.id, { type: "CAPTURE_TIMELINE_SNAPSHOT" });
+      if (!res?.ok) {
+        setFeedback(timelineFeedback, res?.error || "Capture failed.", "err");
+        return;
+      }
+      if (res.entries) renderTimelineGrid(res.entries);
+      else refreshTimelinePanel();
+      setFeedback(timelineFeedback, "Board state captured", "ok");
+    });
+  }
+
+  if (clearTimelineBtn) {
+    clearTimelineBtn.addEventListener("click", async () => {
+      const tab = await getActiveYouTubeTab();
+      await sendTabMessage(tab?.id, { type: "CLEAR_BOARD_TIMELINE" });
+      renderTimelineGrid([]);
+      setFeedback(timelineFeedback, "Timeline cleared", "ok");
+    });
+  }
+
+  if (saveAiKeyBtn) {
+    saveAiKeyBtn.addEventListener("click", () => {
+      savePartial({
+        aiProvider: aiProviderSelect?.value || "gemini",
+        aiApiKey: (aiApiKeyInput?.value || "").trim(),
+      });
+      setFeedback(timelineFeedback, "AI Tutor key saved locally", "ok");
+    });
+  }
 
   async function applyZoomDelta(nextZoom, reset = false) {
     const tab = await getActiveYouTubeTab();

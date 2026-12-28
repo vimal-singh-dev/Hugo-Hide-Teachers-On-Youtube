@@ -85,3 +85,145 @@
   opacity: 1;
   transform: translateY(0);
 }
+
+/* Box-to-Explain selection overlay & floating tutor card */
+#yt-boardview-box-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 70;
+  cursor: crosshair;
+  background: rgba(10, 14, 23, 0.22);
+}
+
+#yt-boardview-box-rect {
+  position: absolute;
+  border: 2px solid #3ea6ff;
+  background: rgba(62, 166, 255, 0.14);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.28);
+  border-radius: 4px;
+  pointer-events: none;
+  display: none;
+}
+
+#yt-boardview-explain-card {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 320px;
+  max-width: calc(100% - 28px);
+  max-height: calc(100% - 68px);
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(17, 20, 26, 0.95);
+  color: #f1f5f9;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  font-family: "YouTube Sans", "Roboto", Arial, sans-serif;
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.bv-explain-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.bv-explain-close {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 16px;
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+}
+
+.bv-explain-close:hover {
+  color: #fff;
+}
+
+.bv-explain-preview {
+  width: 100%;
+  max-height: 110px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #0b0e14;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.bv-explain-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f8fafc;
+  font-size: 12px;
+  outline: none;
+}
+
+.bv-explain-input:focus {
+  border-color: #3ea6ff;
+}
+
+.bv-explain-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.bv-explain-btn {
+  flex: 1;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bv-explain-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.bv-explain-btn.primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.bv-explain-btn.primary:hover {
+  background: #1d4ed8;
+}
+
+.bv-explain-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.bv-explain-output {
+  overflow-y: auto;
+  max-height: 160px;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  color: #e2e8f0;
+}
+
+.bv-explain-output:empty {
+  display: none;
+}

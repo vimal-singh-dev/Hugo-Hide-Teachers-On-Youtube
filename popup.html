@@ -43,6 +43,14 @@
         aria-selected="false"
         data-tab="notes"
       >Notes</button>
+      <button
+        type="button"
+        id="tabTimelineBtn"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        data-tab="timeline"
+      >Timeline</button>
     </div>
 
     <div id="controlsTab" class="tab-panel" data-panel="controls">
@@ -82,10 +90,23 @@
         <span>Auto-reset on camera cuts / slides</span>
       </label>
 
+      <div class="checkbox-row pace-row">
+        <label class="pace-label">
+          <input type="checkbox" id="autoPaceEnabled" />
+          <span>Smart Auto-Pace (silent writing)</span>
+        </label>
+        <select id="autoPaceFastRate" class="pace-select" title="Speed during silent writing">
+          <option value="1.5">1.5x</option>
+          <option value="1.75" selected>1.75x</option>
+          <option value="2.0">2.0x</option>
+        </select>
+      </div>
+
       <section class="control-group tools-group">
         <div class="tools-row">
           <button type="button" id="captureBoardBtn" class="tool-btn" data-action="snapshot" title="Save clean board PNG (Alt+S)">Snapshot</button>
           <button type="button" id="copyBoardBtn" class="tool-btn" data-action="copy-board" title="Copy clean board PNG to clipboard">Copy Image</button>
+          <button type="button" id="boxExplainBtn" class="tool-btn primary" data-action="box-explain" title="Drag box on board to explain (Alt+E)">Box Explain</button>
         </div>
         <div class="tools-row zoom-row">
           <button type="button" id="zoomOutBtn" class="tool-btn compact" data-action="zoom-out" title="Zoom out">-</button>
@@ -133,8 +154,32 @@
       <div id="notesFeedback" class="feedback-line" aria-live="polite"></div>
     </div>
 
+    <div id="timelineTab" class="tab-panel" data-panel="timeline" hidden>
+      <div class="tools-row">
+        <button type="button" id="captureTimelineBtn" class="tool-btn primary">Capture Board State</button>
+        <button type="button" id="clearTimelineBtn" class="tool-btn">Clear</button>
+      </div>
+      <div id="timelineEmpty" class="notes-empty">Board states appear here automatically as the lecture progresses.</div>
+      <div id="timelineGrid" class="timeline-grid"></div>
+
+      <section class="control-group ai-settings-card">
+        <div class="control-header">
+          <label for="aiApiKeyInput">AI Tutor Key (Box-to-Explain)</label>
+          <select id="aiProviderSelect" class="pace-select">
+            <option value="gemini">Gemini</option>
+            <option value="openai">OpenAI</option>
+          </select>
+        </div>
+        <div class="tools-row">
+          <input type="password" id="aiApiKeyInput" class="ai-key-input" placeholder="Paste API key (stored locally)" />
+          <button type="button" id="saveAiKeyBtn" class="tool-btn">Save</button>
+        </div>
+      </section>
+      <div id="timelineFeedback" class="feedback-line" aria-live="polite"></div>
+    </div>
+
     <footer class="footer">
-      <span><code>Alt+B</code> toggle &middot; <code>Alt+S</code> snap &middot; <code>Alt+P</code> peek &middot; <code>Alt+M</code> mark</span>
+      <span><code>Alt+B</code> toggle &middot; <code>Alt+S</code> snap &middot; <code>Alt+E</code> explain &middot; <code>Alt+M</code> mark</span>
     </footer>
   </div>
   <script src="shared/lecture-utils.js"></script>

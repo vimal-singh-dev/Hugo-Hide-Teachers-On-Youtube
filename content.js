@@ -8,6 +8,8 @@
     maskExpansion: 6,       // 0..20 px feather/dilation
     boardUpdateSpeed: 0.35, // 0.05..1.0
     autoSceneReset: true,
+    autoPaceEnabled: false,
+    autoPaceFastRate: 1.75,
   };
 
   const IDLE_TEARDOWN_MS = 15000;
@@ -254,6 +256,7 @@
     let enabledChanged = false;
     let maskOptionsChanged = false;
     let opacityChanged = false;
+    let autoPaceChanged = false;
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in settings) {
         settings[key] = newValue;
@@ -261,6 +264,9 @@
         if (key === "teacherOpacity") opacityChanged = true;
         if (key === "maskExpansion" || key === "teacherOpacity") {
           maskOptionsChanged = true;
+        }
+        if (key === "autoPaceEnabled" || key === "autoPaceFastRate") {
+          autoPaceChanged = true;
         }
       }
     }
@@ -270,6 +276,9 @@
     if (enabledChanged) {
       applyEnabledState();
     } else if (settings.enabled) {
+      if (autoPaceChanged) {
+        syncAutoPaceState();
+      }
       if (maskOptionsChanged && latestRawMask && latestMaskW > 0 && latestMaskH > 0 && gl) {
         uploadPackedMask(latestRawMask, latestMaskW, latestMaskH);
       }
@@ -363,6 +372,35 @@
       const targetTime = Number.isFinite(rawTime) ? Math.max(0, Math.min(maxDur, rawTime)) : 0;
       videoEl.currentTime = targetTime;
       sendResponse({ ok: true, currentTime: videoEl.currentTime });
+      return true;
+    }
+    if (msg.type === "GET_BOARD_TIMELINE") {
+      const vid = getCurrentVideoId();
+      loadTimelineForVideo(vid).then((entries) => {
+        sendResponse({ ok: true, videoId: vid, entries });
+      });
+      return true;
+    }
+    if (msg.type === "CAPTURE_TIMELINE_SNAPSHOT") {
+      captureTimelineFrame(true).then((res) => {
+        sendResponse(res);
+      });
+      return true;
+    }
+    if (msg.type === "CLEAR_BOARD_TIMELINE") {
+      const vid = getCurrentVideoId();
+      clearTimelineForVideo(vid).then(() => {
+        sendResponse({ ok: true, videoId: vid });
+      });
+      return true;
+    }
+    if (msg.type === "START_BOX_EXPLAIN") {
+      if (!settings.enabled) {
+        sendResponse({ ok: false, error: "Enable Hugo to select a board region." });
+        return true;
+      }
+      startBoxExplainMode();
+      sendResponse({ ok: true });
       return true;
     }
   });
@@ -1211,6 +1249,8 @@
     clearTimeout(idleTeardownTimer);
     idleTeardownTimer = null;
     stopLoop();
+    stopAutoPace(true);
+    exitBoxExplainMode();
 
     if (segIframe) {
       const oldIframe = segIframe;
@@ -1583,10 +1623,14 @@
           if (settings.enabled) renderCurrentFrame(true);
         });
         videoEl.addEventListener("play", () => {
-          if (settings.enabled) scheduleNextFrame();
+          if (settings.enabled) {
+            scheduleNextFrame();
+            syncAutoPaceState();
+          }
         });
         videoEl.addEventListener("pause", () => {
           stopLoop();
+          stopAutoPace(true);
         });
       }
     } else {
@@ -1630,6 +1674,7 @@
       );
       renderCurrentFrame(true);
       scheduleNextFrame();
+      syncAutoPaceState();
     } else {
       isPeeking = false;
       zoomLevel = 1.0;
@@ -1638,6 +1683,8 @@
       updateZoomClasses();
       overlayCanvas?.classList.remove("bv-active");
       stopLoop();
+      stopAutoPace(true);
+      exitBoxExplainMode();
       setStatus("IDLE", "Paused");
       clearTimeout(idleTeardownTimer);
       idleTeardownTimer = setTimeout(() => {
@@ -1861,11 +1908,611 @@
     }
 
     runCompositePass();
+    maybeAutoCaptureTimeline();
+  }
+
+  // --- Feature 1: Visual Board Timeline (Scrub by Board State) ---
+
+  const TIMELINE_MAX_ENTRIES = 24;
+  const TIMELINE_MAX_VIDEOS = 8;
+  const TIMELINE_W = 160;
+  const TIMELINE_H = 90;
+  const TIMELINE_SIG_W = 16;
+  const TIMELINE_SIG_H = 9;
+  let timelineCanvas = null;
+  let timelineCtx = null;
+  let lastTimelineCheckTime = 0;
+  let lastTimelineSig = null;
+  let lastTimelineVideoTime = -10;
+  let timelineCache = { videoId: null, entries: [] };
+
+  function getCurrentVideoId() {
+    const utils = globalThis.HugoLectureUtils;
+    return utils ? utils.extractVideoId(location.href) : null;
+  }
+
+  function computeThumbSignature(ctx, w, h) {
+    const img = ctx.getImageData(0, 0, w, h).data;
+    const stepX = Math.max(1, Math.floor(w / TIMELINE_SIG_W));
+    const stepY = Math.max(1, Math.floor(h / TIMELINE_SIG_H));
+    const sig = [];
+    for (let y = 0; y < h; y += stepY) {
+      for (let x = 0; x < w; x += stepX) {
+        const idx = (y * w + x) * 4;
+        const lum = Math.round(img[idx] * 0.299 + img[idx + 1] * 0.587 + img[idx + 2] * 0.114);
+        sig.push(lum);
+      }
+    }
+    return sig;
+  }
+
+  function sigDiff(a, b) {
+    if (!a || !b || a.length !== b.length || a.length === 0) return 255;
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) {
+      sum += Math.abs(a[i] - b[i]);
+    }
+    return sum / a.length;
+  }
+
+  function loadTimelineForVideo(videoId) {
+    return new Promise((resolve) => {
+      if (!videoId) {
+        resolve([]);
+        return;
+      }
+      if (timelineCache.videoId === videoId && Array.isArray(timelineCache.entries)) {
+        resolve(timelineCache.entries.slice());
+        return;
+      }
+      chrome.storage.local.get({ boardTimelineByVideo: {} }, (res) => {
+        if (chrome.runtime.lastError) {
+          resolve([]);
+          return;
+        }
+        const map = res.boardTimelineByVideo || {};
+        const entries = Array.isArray(map[videoId]) ? map[videoId] : [];
+        timelineCache = { videoId, entries: entries.slice() };
+        resolve(entries.slice());
+      });
+    });
+  }
+
+  function saveTimelineEntry(videoId, entry) {
+    return new Promise((resolve) => {
+      if (!videoId) {
+        resolve([]);
+        return;
+      }
+      chrome.storage.local.get({ boardTimelineByVideo: {} }, (res) => {
+        const map = (res && res.boardTimelineByVideo) || {};
+        const existing = Array.isArray(map[videoId]) ? map[videoId].slice() : [];
+        existing.push(entry);
+        existing.sort((a, b) => a.time - b.time);
+        while (existing.length > TIMELINE_MAX_ENTRIES) {
+          existing.shift();
+        }
+        map[videoId] = existing;
+
+        const keys = Object.keys(map);
+        if (keys.length > TIMELINE_MAX_VIDEOS) {
+          keys.sort((a, b) => {
+            const ta = map[a]?.[map[a].length - 1]?.createdAt || 0;
+            const tb = map[b]?.[map[b].length - 1]?.createdAt || 0;
+            return ta - tb;
+          });
+          while (keys.length > TIMELINE_MAX_VIDEOS) {
+            const drop = keys.shift();
+            delete map[drop];
+          }
+        }
+
+        timelineCache = { videoId, entries: existing.slice() };
+        chrome.storage.local.set({ boardTimelineByVideo: map }, () => {
+          resolve(existing.slice());
+        });
+      });
+    });
+  }
+
+  function clearTimelineForVideo(videoId) {
+    return new Promise((resolve) => {
+      if (!videoId) {
+        resolve();
+        return;
+      }
+      lastTimelineSig = null;
+      lastTimelineVideoTime = -10;
+      timelineCache = { videoId, entries: [] };
+      chrome.storage.local.get({ boardTimelineByVideo: {} }, (res) => {
+        const map = (res && res.boardTimelineByVideo) || {};
+        delete map[videoId];
+        chrome.storage.local.set({ boardTimelineByVideo: map }, () => resolve());
+      });
+    });
+  }
+
+  async function captureTimelineFrame(force = false) {
+    if (!settings.enabled || !gl || gl.isContextLost() || !videoEl || !isVideoRoute()) {
+      return { ok: false, error: "Enable Hugo on a playing video first." };
+    }
+    if (statusState === "CORS_BLOCKED") {
+      return { ok: false, error: "Video stream blocks pixel access." };
+    }
+    if (texW <= 0 || texH <= 0) {
+      return { ok: false, error: "Board buffer not ready yet." };
+    }
+
+    ensureSnapshotBuffers(texW, texH);
+    runCompositePass({
+      targetFbo: snapshotFbo,
+      viewportW: texW,
+      viewportH: texH,
+      teacherOpacity: 0.0,
+      zoom: 1.0,
+      panX: 0.0,
+      panY: 0.0,
+    });
+
+    if (!timelineCanvas) {
+      timelineCanvas = document.createElement("canvas");
+      timelineCanvas.width = TIMELINE_W;
+      timelineCanvas.height = TIMELINE_H;
+      timelineCtx = timelineCanvas.getContext("2d");
+    }
+
+    const tmpCanvas = document.createElement("canvas");
+    tmpCanvas.width = texW;
+    tmpCanvas.height = texH;
+    const tmpCtx = tmpCanvas.getContext("2d");
+    const rawPixels = new Uint8Array(texW * texH * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, snapshotFbo);
+    gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, rawPixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const imgData = tmpCtx.createImageData(texW, texH);
+    const dst = imgData.data;
+    const rowBytes = texW * 4;
+    for (let y = 0; y < texH; y++) {
+      dst.set(rawPixels.subarray((texH - 1 - y) * rowBytes, (texH - y) * rowBytes), y * rowBytes);
+    }
+    tmpCtx.putImageData(imgData, 0, 0);
+
+    timelineCtx.drawImage(tmpCanvas, 0, 0, TIMELINE_W, TIMELINE_H);
+    const sig = computeThumbSignature(timelineCtx, TIMELINE_W, TIMELINE_H);
+    const curTime = videoEl.currentTime || 0;
+
+    if (!force && lastTimelineSig) {
+      const diff = sigDiff(sig, lastTimelineSig);
+      if (diff < 12 || Math.abs(curTime - lastTimelineVideoTime) < 3.0) {
+        return { ok: true, skipped: true };
+      }
+    }
+
+    const videoId = getCurrentVideoId();
+    if (!videoId) return { ok: false, error: "No video ID." };
+
+    const utils = globalThis.HugoLectureUtils;
+    const label = utils ? utils.formatTimestamp(curTime) : `${Math.floor(curTime)}s`;
+    const dataUrl = timelineCanvas.toDataURL("image/jpeg", 0.72);
+    const entry = {
+      id: `${Date.now()}-${Math.floor(curTime * 10)}`,
+      time: Math.round(curTime * 10) / 10,
+      label,
+      dataUrl,
+      createdAt: Date.now(),
+    };
+
+    lastTimelineSig = sig;
+    lastTimelineVideoTime = curTime;
+    const entries = await saveTimelineEntry(videoId, entry);
+    return { ok: true, entry, entries };
+  }
+
+  function maybeAutoCaptureTimeline() {
+    if (!settings.enabled || !hasMask || !videoEl || videoEl.paused || videoEl.ended) return;
+    const now = performance.now();
+    if (now - lastTimelineCheckTime < 2600) return;
+    lastTimelineCheckTime = now;
+    captureTimelineFrame(false).catch(() => {});
+  }
+
+  // --- Feature 2: Smart "Writing-Speed" Auto-Pacing ---
+
+  let autoPaceTimer = null;
+  let autoPaceAudioCtx = null;
+  let autoPaceAnalyser = null;
+  let autoPaceSource = null;
+  let autoPaceBuf = null;
+  let autoPaceStream = null;
+  let autoPaceIsFast = false;
+  let autoPaceSavedRate = 1.0;
+  let autoPaceSilenceStart = 0;
+  let autoPaceLastCaption = "";
+  let autoPaceLastCaptionTime = 0;
+
+  function initAutoPaceAudio() {
+    if (!videoEl || autoPaceAnalyser) return;
+    try {
+      const capFn = videoEl.captureStream || videoEl.mozCaptureStream;
+      if (typeof capFn !== "function") return;
+      autoPaceStream = capFn.call(videoEl);
+      if (!autoPaceStream || autoPaceStream.getAudioTracks().length === 0) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      autoPaceAudioCtx = new AudioCtx();
+      autoPaceSource = autoPaceAudioCtx.createMediaStreamSource(autoPaceStream);
+      autoPaceAnalyser = autoPaceAudioCtx.createAnalyser();
+      autoPaceAnalyser.fftSize = 512;
+      autoPaceSource.connect(autoPaceAnalyser);
+      autoPaceBuf = new Float32Array(autoPaceAnalyser.fftSize);
+    } catch (_) {
+      autoPaceAnalyser = null;
+    }
+  }
+
+  function stopAutoPace(restoreRate = true) {
+    if (autoPaceTimer) {
+      clearInterval(autoPaceTimer);
+      autoPaceTimer = null;
+    }
+    if (restoreRate && autoPaceIsFast && videoEl) {
+      videoEl.playbackRate = autoPaceSavedRate || 1.0;
+    }
+    autoPaceIsFast = false;
+    autoPaceSilenceStart = 0;
+    if (autoPaceSource) {
+      try {
+        autoPaceSource.disconnect();
+      } catch (_) {}
+      autoPaceSource = null;
+    }
+    if (autoPaceAudioCtx) {
+      try {
+        autoPaceAudioCtx.close();
+      } catch (_) {}
+      autoPaceAudioCtx = null;
+    }
+    autoPaceAnalyser = null;
+    autoPaceBuf = null;
+    autoPaceStream = null;
+  }
+
+  function syncAutoPaceState() {
+    if (!settings.enabled || !settings.autoPaceEnabled || !videoEl || videoEl.paused || videoEl.ended) {
+      stopAutoPace(true);
+      return;
+    }
+    initAutoPaceAudio();
+    if (autoPaceTimer) return;
+
+    autoPaceTimer = setInterval(() => {
+      if (!settings.enabled || !settings.autoPaceEnabled || !videoEl || videoEl.paused || videoEl.ended) {
+        stopAutoPace(true);
+        return;
+      }
+
+      const now = performance.now();
+      let isSpeaking = false;
+
+      if (autoPaceAnalyser && autoPaceBuf) {
+        if (autoPaceAudioCtx?.state === "suspended") {
+          autoPaceAudioCtx.resume().catch(() => {});
+        }
+        autoPaceAnalyser.getFloatTimeDomainData(autoPaceBuf);
+        let sumSq = 0;
+        for (let i = 0; i < autoPaceBuf.length; i++) {
+          sumSq += autoPaceBuf[i] * autoPaceBuf[i];
+        }
+        const rms = Math.sqrt(sumSq / autoPaceBuf.length);
+        if (rms > 0.012) {
+          isSpeaking = true;
+        }
+      }
+
+      // Secondary caption activity check
+      const capEl = playerEl?.querySelector(".ytp-caption-segment");
+      const capText = capEl ? capEl.textContent.trim() : "";
+      if (capText && capText !== autoPaceLastCaption) {
+        autoPaceLastCaption = capText;
+        autoPaceLastCaptionTime = now;
+      }
+      if (now - autoPaceLastCaptionTime < 1400) {
+        isSpeaking = true;
+      }
+
+      if (isSpeaking) {
+        autoPaceSilenceStart = 0;
+        if (autoPaceIsFast) {
+          videoEl.playbackRate = autoPaceSavedRate || 1.0;
+          autoPaceIsFast = false;
+          showToast(`Hugo: Normal speed (${videoEl.playbackRate}x)`);
+        }
+      } else {
+        if (autoPaceSilenceStart === 0) {
+          autoPaceSilenceStart = now;
+        } else if (!autoPaceIsFast && now - autoPaceSilenceStart >= 1800) {
+          const fastRate = Math.max(1.25, Math.min(2.5, Number(settings.autoPaceFastRate) || 1.75));
+          autoPaceSavedRate = videoEl.playbackRate || 1.0;
+          if (videoEl.playbackRate < fastRate) {
+            videoEl.playbackRate = fastRate;
+            autoPaceIsFast = true;
+            showToast(`Hugo: Auto-Pace ${fastRate}x (silent writing)`);
+          }
+        }
+      }
+    }, 250);
+  }
+
+  // --- Feature 4: Select-on-Board AI Tutor (Box-to-Explain) ---
+
+  let boxOverlayEl = null;
+  let boxRectEl = null;
+  let explainCardEl = null;
+  let boxDragStart = null;
+
+  function exitBoxExplainMode() {
+    boxDragStart = null;
+    if (boxOverlayEl) {
+      boxOverlayEl.remove();
+      boxOverlayEl = null;
+      boxRectEl = null;
+    }
+    if (explainCardEl) {
+      explainCardEl.remove();
+      explainCardEl = null;
+    }
+  }
+
+  function cropCleanBoardRegion(normX, normY, normW, normH) {
+    const full = captureCleanBoardSnapshot();
+    if (!full.ok) return Promise.resolve(full);
+
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        // Account for current zoom & pan so the box selects the exact visible region
+        const z = Math.max(1.0, zoomLevel);
+        const u0 = Math.max(0, Math.min(1, (normX - 0.5) / z + 0.5 + panX));
+        const v0 = Math.max(0, Math.min(1, (normY - 0.5) / z + 0.5 - panY));
+        const u1 = Math.max(0, Math.min(1, (normX + normW - 0.5) / z + 0.5 + panX));
+        const v1 = Math.max(0, Math.min(1, (normY + normH - 0.5) / z + 0.5 - panY));
+
+        const sx = Math.max(0, Math.floor(Math.min(u0, u1) * img.width));
+        const sy = Math.max(0, Math.floor(Math.min(v0, v1) * img.height));
+        const sw = Math.max(8, Math.min(img.width - sx, Math.ceil(Math.abs(u1 - u0) * img.width)));
+        const sh = Math.max(8, Math.min(img.height - sy, Math.ceil(Math.abs(v1 - v0) * img.height)));
+
+        const cropCanvas = document.createElement("canvas");
+        cropCanvas.width = sw;
+        cropCanvas.height = sh;
+        const ctx = cropCanvas.getContext("2d");
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+        resolve({ ok: true, dataUrl: cropCanvas.toDataURL("image/png"), width: sw, height: sh });
+      };
+      img.onerror = () => resolve({ ok: false, error: "Failed to process board crop." });
+      img.src = full.dataUrl;
+    });
+  }
+
+  function showExplainCard(cropResult) {
+    if (!playerEl) return;
+    if (explainCardEl) explainCardEl.remove();
+
+    const card = document.createElement("div");
+    card.id = "yt-boardview-explain-card";
+
+    const header = document.createElement("div");
+    header.className = "bv-explain-header";
+    header.innerHTML = `<span>Board Tutor</span>`;
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "bv-explain-close";
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => exitBoxExplainMode());
+    header.appendChild(closeBtn);
+
+    const preview = document.createElement("img");
+    preview.className = "bv-explain-preview";
+    preview.src = cropResult.dataUrl;
+    preview.alt = "Selected board region";
+
+    const input = document.createElement("input");
+    input.className = "bv-explain-input";
+    input.type = "text";
+    input.placeholder = "Ask about this (default: Explain step-by-step)";
+
+    const actions = document.createElement("div");
+    actions.className = "bv-explain-actions";
+
+    const askBtn = document.createElement("button");
+    askBtn.className = "bv-explain-btn primary";
+    askBtn.type = "button";
+    askBtn.textContent = "Explain with AI";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "bv-explain-btn";
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy Crop";
+
+    const saveNoteBtn = document.createElement("button");
+    saveNoteBtn.className = "bv-explain-btn";
+    saveNoteBtn.type = "button";
+    saveNoteBtn.textContent = "Save Note";
+
+    actions.append(askBtn, copyBtn, saveNoteBtn);
+
+    const output = document.createElement("div");
+    output.className = "bv-explain-output";
+
+    let latestExplanation = "";
+
+    askBtn.addEventListener("click", () => {
+      askBtn.disabled = true;
+      askBtn.textContent = "Thinking...";
+      output.textContent = "Analyzing selected board region...";
+      chrome.runtime.sendMessage(
+        {
+          type: "EXPLAIN_BOARD_REGION",
+          imageDataUrl: cropResult.dataUrl,
+          prompt: input.value.trim(),
+        },
+        (res) => {
+          askBtn.disabled = false;
+          askBtn.textContent = "Explain with AI";
+          if (chrome.runtime.lastError) {
+            output.textContent = chrome.runtime.lastError.message;
+            return;
+          }
+          if (res?.ok) {
+            latestExplanation = res.answer;
+            output.textContent = res.answer;
+          } else {
+            output.textContent = res?.error || "Failed to get explanation.";
+          }
+        }
+      );
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        const resp = await fetch(cropResult.dataUrl);
+        const blob = await resp.blob();
+        await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy Crop";
+        }, 1500);
+      } catch {
+        copyBtn.textContent = "Copy failed";
+      }
+    });
+
+    saveNoteBtn.addEventListener("click", () => {
+      const utils = globalThis.HugoLectureUtils;
+      const vid = getCurrentVideoId();
+      if (!utils || !vid || !videoEl) return;
+      const text =
+        latestExplanation ||
+        input.value.trim() ||
+        `Board selection (${utils.formatTimestamp(videoEl.currentTime)})`;
+      chrome.storage.local.get({ lectureNotesByVideo: {} }, (res) => {
+        const map = (res && res.lectureNotesByVideo) || {};
+        const item = utils.createNoteItem({
+          timestamp: videoEl.currentTime,
+          text: text.slice(0, 1000),
+          type: "note",
+        });
+        const updated = utils.upsertVideoNotes(map, {
+          videoId: vid,
+          title: getVideoTitle(),
+          url: location.href,
+          item,
+        });
+        chrome.storage.local.set({ lectureNotesByVideo: updated }, () => {
+          saveNoteBtn.textContent = "Saved!";
+          setTimeout(() => {
+            saveNoteBtn.textContent = "Save Note";
+          }, 1500);
+        });
+      });
+    });
+
+    card.append(header, preview, input, actions, output);
+    playerEl.appendChild(card);
+    explainCardEl = card;
+  }
+
+  function startBoxExplainMode() {
+    if (!settings.enabled || !playerEl || !overlayCanvas) return;
+    exitBoxExplainMode();
+
+    const overlay = document.createElement("div");
+    overlay.id = "yt-boardview-box-overlay";
+    const rect = document.createElement("div");
+    rect.id = "yt-boardview-box-rect";
+    overlay.appendChild(rect);
+
+    showToast("Drag a box on the board to explain (Esc to cancel)");
+
+    overlay.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const bounds = overlay.getBoundingClientRect();
+      boxDragStart = {
+        x: e.clientX - bounds.left,
+        y: e.clientY - bounds.top,
+        w: bounds.width,
+        h: bounds.height,
+      };
+      rect.style.display = "block";
+      rect.style.left = `${boxDragStart.x}px`;
+      rect.style.top = `${boxDragStart.y}px`;
+      rect.style.width = "0px";
+      rect.style.height = "0px";
+    });
+
+    overlay.addEventListener("mousemove", (e) => {
+      if (!boxDragStart) return;
+      const bounds = overlay.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(bounds.width, e.clientX - bounds.left));
+      const curY = Math.max(0, Math.min(bounds.height, e.clientY - bounds.top));
+      const left = Math.min(boxDragStart.x, curX);
+      const top = Math.min(boxDragStart.y, curY);
+      const width = Math.abs(curX - boxDragStart.x);
+      const height = Math.abs(curY - boxDragStart.y);
+      rect.style.left = `${left}px`;
+      rect.style.top = `${top}px`;
+      rect.style.width = `${width}px`;
+      rect.style.height = `${height}px`;
+    });
+
+    overlay.addEventListener("mouseup", async (e) => {
+      if (!boxDragStart) return;
+      const bounds = overlay.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(bounds.width, e.clientX - bounds.left));
+      const curY = Math.max(0, Math.min(bounds.height, e.clientY - bounds.top));
+      const left = Math.min(boxDragStart.x, curX);
+      const top = Math.min(boxDragStart.y, curY);
+      const width = Math.abs(curX - boxDragStart.x);
+      const height = Math.abs(curY - boxDragStart.y);
+      boxDragStart = null;
+      overlay.remove();
+      boxOverlayEl = null;
+      boxRectEl = null;
+
+      if (width < 16 || height < 16 || bounds.width <= 0 || bounds.height <= 0) {
+        showToast("Selection too small");
+        return;
+      }
+
+      const cropRes = await cropCleanBoardRegion(
+        left / bounds.width,
+        top / bounds.height,
+        width / bounds.width,
+        height / bounds.height
+      );
+      if (!cropRes.ok) {
+        showToast(cropRes.error || "Could not crop board");
+        return;
+      }
+      showExplainCard(cropRes);
+    });
+
+    playerEl.appendChild(overlay);
+    boxOverlayEl = overlay;
+    boxRectEl = rect;
   }
 
   // --- Keyboard shortcuts (Alt+B/R/S/P/0/M) ---
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && (boxOverlayEl || explainCardEl)) {
+      e.preventDefault();
+      exitBoxExplainMode();
+      return;
+    }
     if (e.repeat) return;
     if (!e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) {
@@ -1883,6 +2530,9 @@
     } else if (e.code === "KeyP" && settings.enabled) {
       e.preventDefault();
       togglePeekState();
+    } else if (e.code === "KeyE" && settings.enabled) {
+      e.preventDefault();
+      startBoxExplainMode();
     } else if ((e.code === "Digit0" || e.code === "Numpad0" || e.key === "0") && settings.enabled) {
       e.preventDefault();
       resetZoomState();
