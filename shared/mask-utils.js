@@ -264,7 +264,7 @@
 
     const opts = options || {};
     const attack = Number.isFinite(opts.attack) ? opts.attack : 0.78;
-    const release = Number.isFinite(opts.release) ? opts.release : 0.62;
+    const release = Number.isFinite(opts.release) ? opts.release : 0.72;
     const snapDelta = Number.isFinite(opts.snapDelta) ? opts.snapDelta : 80;
 
     for (let i = 0; i < len; i++) {
@@ -275,7 +275,7 @@
         dst[i] = c;
       } else if (diff >= 0) {
         dst[i] = Math.round(p + diff * attack);
-      } else if (c < 20 && p < 55) {
+      } else if (c < 25 && p < 70) {
         // Snap low-confidence tails to zero so uncovered board updates promptly
         dst[i] = c;
       } else {

@@ -1,15 +1,52 @@
 (() => {
   "use strict";
 
-  async function explainWithGemini(apiKey, imageDataUrl, promptText) {
-    const base64 = imageDataUrl.replace(/^data:image\/\w+;base64,/, "");
-    const url =
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" +
-      encodeURIComponent(apiKey);
+  const MAX_IMAGE_DATA_URL_LEN = 5 * 1024 * 1024;
+  const MAX_PROMPT_LEN = 1000;
+  const API_TIMEOUT_MS = 25000;
+  const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 
-    const res = await fetch(url, {
+  function sanitizeError(err, apiKey) {
+    let msg = err?.name === "AbortError" ? "AI request timed out." : err?.message || String(err);
+    if (apiKey && msg.includes(apiKey)) {
+      msg = msg.split(apiKey).join("[REDACTED]");
+    }
+    return msg;
+  }
+
+  function isAllowedSender(sender) {
+    if (!sender || sender.id !== chrome.runtime.id) return false;
+    const url = sender.url || "";
+    const extOrigin = chrome.runtime.getURL("");
+    return url.startsWith("https://www.youtube.com/") || url.startsWith(extOrigin);
+  }
+
+  async function fetchWithTimeout(url, options) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function explainWithGemini(apiKey, imageDataUrl, promptText) {
+    const commaIdx = imageDataUrl.indexOf(",");
+    const header = imageDataUrl.slice(0, commaIdx);
+    const mimeMatch = header.match(/^data:(image\/(?:png|jpeg|webp));base64$/);
+    const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
+    const base64 = imageDataUrl.slice(commaIdx + 1);
+
+    const url =
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+
+    const res = await fetchWithTimeout(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
       body: JSON.stringify({
         contents: [
           {
@@ -21,7 +58,7 @@
               },
               {
                 inline_data: {
-                  mime_type: "image/png",
+                  mime_type: mimeType,
                   data: base64,
                 },
               },
@@ -48,7 +85,7 @@
   }
 
   async function explainWithOpenAI(apiKey, imageDataUrl, promptText) {
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    const res = await fetchWithTimeout("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -89,17 +126,23 @@
     return text;
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== "EXPLAIN_BOARD_REGION") return false;
+    if (!isAllowedSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender." });
+      return false;
+    }
 
+    let activeKey = "";
     (async () => {
       try {
         const stored = await chrome.storage.local.get({
           aiProvider: "gemini",
           aiApiKey: "",
         });
-        const provider = (msg.provider || stored.aiProvider || "gemini").toLowerCase();
-        const apiKey = (msg.apiKey || stored.aiApiKey || "").trim();
+        const provider = (stored.aiProvider || "gemini").toLowerCase();
+        const apiKey = (stored.aiApiKey || "").trim();
+        activeKey = apiKey;
 
         if (!apiKey) {
           sendResponse({
@@ -110,19 +153,27 @@
           return;
         }
 
-        if (!msg.imageDataUrl) {
-          sendResponse({ ok: false, error: "Missing cropped board image." });
+        const imageDataUrl = typeof msg.imageDataUrl === "string" ? msg.imageDataUrl : "";
+        if (
+          !imageDataUrl ||
+          imageDataUrl.length > MAX_IMAGE_DATA_URL_LEN ||
+          !IMAGE_DATA_URL_RE.test(imageDataUrl)
+        ) {
+          sendResponse({ ok: false, error: "Invalid or oversized board image." });
           return;
         }
 
+        const rawPrompt = typeof msg.prompt === "string" ? msg.prompt.trim() : "";
+        const safePrompt = rawPrompt.slice(0, MAX_PROMPT_LEN);
+
         const answer =
           provider === "openai"
-            ? await explainWithOpenAI(apiKey, msg.imageDataUrl, msg.prompt)
-            : await explainWithGemini(apiKey, msg.imageDataUrl, msg.prompt);
+            ? await explainWithOpenAI(apiKey, imageDataUrl, safePrompt)
+            : await explainWithGemini(apiKey, imageDataUrl, safePrompt);
 
         sendResponse({ ok: true, answer, provider });
       } catch (err) {
-        sendResponse({ ok: false, error: err?.message || String(err) });
+        sendResponse({ ok: false, error: sanitizeError(err, activeKey) });
       }
     })();
 

@@ -288,8 +288,9 @@
     }
   });
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !msg.type) return;
+    if (sender?.id && sender.id !== chrome.runtime.id) return;
     if (msg.type === "GET_STATUS") {
       sendResponse({
         status: statusState,
@@ -1359,7 +1360,7 @@
           prevSmoothedMask,
           prevSmoothedMask,
           len,
-          { attack: 0.78, release: 0.62, snapDelta: 80 }
+          { attack: 0.78, release: 0.72, snapDelta: 80 }
         );
       }
 
@@ -2304,7 +2305,9 @@
 
     const header = document.createElement("div");
     header.className = "bv-explain-header";
-    header.innerHTML = `<span>Board Tutor</span>`;
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = "Board Tutor";
+    header.appendChild(titleSpan);
     const closeBtn = document.createElement("button");
     closeBtn.className = "bv-explain-close";
     closeBtn.type = "button";
@@ -2314,7 +2317,9 @@
 
     const preview = document.createElement("img");
     preview.className = "bv-explain-preview";
-    preview.src = cropResult.dataUrl;
+    if (typeof cropResult.dataUrl === "string" && cropResult.dataUrl.startsWith("data:image/png;base64,")) {
+      preview.src = cropResult.dataUrl;
+    }
     preview.alt = "Selected board region";
 
     const input = document.createElement("input");

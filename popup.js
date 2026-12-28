@@ -98,7 +98,12 @@
     if (autoPaceEnabled) autoPaceEnabled.checked = Boolean(s.autoPaceEnabled);
     if (autoPaceFastRate) autoPaceFastRate.value = String(s.autoPaceFastRate || 1.75);
     if (aiProviderSelect) aiProviderSelect.value = s.aiProvider || "gemini";
-    if (aiApiKeyInput) aiApiKeyInput.value = s.aiApiKey || "";
+    if (aiApiKeyInput) {
+      aiApiKeyInput.value = "";
+      aiApiKeyInput.placeholder = s.aiApiKey
+        ? "Key saved (paste new key to replace)"
+        : "Paste API key (stored locally)";
+    }
   }
 
   function renderZoomAndPeek(zoom, peeking) {
@@ -328,6 +333,9 @@
     }
     timelineEmpty.hidden = true;
     for (const item of entries) {
+      if (typeof item.dataUrl !== "string" || !item.dataUrl.startsWith("data:image/")) {
+        continue;
+      }
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "timeline-card";
@@ -547,11 +555,17 @@
 
   if (saveAiKeyBtn) {
     saveAiKeyBtn.addEventListener("click", () => {
-      savePartial({
-        aiProvider: aiProviderSelect?.value || "gemini",
-        aiApiKey: (aiApiKeyInput?.value || "").trim(),
-      });
-      setFeedback(timelineFeedback, "AI Tutor key saved locally", "ok");
+      const entered = (aiApiKeyInput?.value || "").trim();
+      const patch = { aiProvider: aiProviderSelect?.value || "gemini" };
+      if (entered) {
+        patch.aiApiKey = entered;
+      }
+      savePartial(patch);
+      if (entered && aiApiKeyInput) {
+        aiApiKeyInput.value = "";
+        aiApiKeyInput.placeholder = "Key saved (paste new key to replace)";
+      }
+      setFeedback(timelineFeedback, entered ? "AI Tutor key saved locally" : "AI provider updated", "ok");
     });
   }
 
