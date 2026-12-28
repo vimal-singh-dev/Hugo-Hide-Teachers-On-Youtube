@@ -74,6 +74,7 @@ test("manifest.json is valid MV3 1.1.0 with publish-ready metadata and minimal p
   assert.equal(typeof csp, "string");
   assert.ok(csp.includes("'self'"));
   assert.ok(csp.includes("'wasm-unsafe-eval'"));
+  assert.ok(csp.includes("connect-src 'self'"));
 });
 
 test("all icons have exact PNG IHDR dimensions and all scripts, resources, and store docs exist", () => {

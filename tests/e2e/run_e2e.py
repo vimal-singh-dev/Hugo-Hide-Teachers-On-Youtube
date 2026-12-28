@@ -207,7 +207,7 @@ def build_mock_youtube_html(video_url: str) -> str:
 class CDPClient:
     """Minimal synchronous CDP WebSocket client supporting flattened Target sessions."""
 
-    def __init__(self, ws_url: str, video_bytes: bytes = b""):
+    def __init__(self, ws_url: str, video_bytes: bytes = b"", target_url: str = ""):
         self.ws = websocket.create_connection(ws_url, timeout=30)
         self.ws.settimeout(0.2)
         self.next_id = 1
@@ -215,9 +215,41 @@ class CDPClient:
         self.events: list[dict] = []
         self.console_errors: list[dict] = []
         self.runtime_exceptions: list[dict] = []
+        self.target_url: str = target_url
         self.attached_sessions: dict[str, str] = {}  # sessionId -> url
+        self.target_to_session: dict[str, str] = {}  # targetId -> sessionId
+        self.network_enabled_sessions: set[str] = set()
+        self.observed_extension_targets: set[str] = set()
+        if target_url.startswith("chrome-extension://"):
+            self.observed_extension_targets.add(target_url)
+        self.extension_external_requests: list[dict] = []
+        self.extension_network_failures: list[dict] = []
+        self.extension_http_errors: list[dict] = []
+        self.extension_logs: list[dict] = []
+        self._ext_req_map: dict[tuple[str | None, str], dict] = {}
         self.fetch_mock_html: str | None = None
         self.video_bytes: bytes = video_bytes
+
+    def merge_from(self, other: "CDPClient"):
+        self.console_errors.extend(other.console_errors)
+        self.runtime_exceptions.extend(other.runtime_exceptions)
+        self.observed_extension_targets.update(other.observed_extension_targets)
+        self.extension_external_requests.extend(other.extension_external_requests)
+        self.extension_network_failures.extend(other.extension_network_failures)
+        self.extension_http_errors.extend(other.extension_http_errors)
+        self.extension_logs.extend(other.extension_logs)
+
+    def _resolve_target_url(self, session_id: str | None) -> str:
+        if session_id is None:
+            return self.target_url or "page"
+        return self.attached_sessions.get(session_id, "page")
+
+    def _maybe_enable_extension_network(self, sid: str, url: str):
+        if url.startswith("chrome-extension://"):
+            self.observed_extension_targets.add(url)
+            if sid not in self.network_enabled_sessions:
+                self.network_enabled_sessions.add(sid)
+                self.send_async("Network.enable", {}, session_id=sid)
 
     def close(self):
         try:
@@ -234,42 +266,134 @@ class CDPClient:
         if method == "Target.attachedToTarget":
             sid = params.get("sessionId")
             tinfo = params.get("targetInfo", {})
+            tid = tinfo.get("targetId")
+            url = tinfo.get("url", "")
             if sid:
-                self.attached_sessions[sid] = tinfo.get("url", "")
+                self.attached_sessions[sid] = url
+                if tid:
+                    self.target_to_session[tid] = sid
                 self.send_async("Runtime.enable", {}, session_id=sid)
                 self.send_async("Log.enable", {}, session_id=sid)
+                self._maybe_enable_extension_network(sid, url)
+        elif method == "Target.targetInfoChanged":
+            tinfo = params.get("targetInfo", {})
+            tid = tinfo.get("targetId")
+            url = tinfo.get("url", "")
+            sid = self.target_to_session.get(tid) if tid else None
+            if sid and url:
+                self.attached_sessions[sid] = url
+                self._maybe_enable_extension_network(sid, url)
         elif method == "Target.detachedFromTarget":
             sid = params.get("sessionId")
             if sid and sid in self.attached_sessions:
                 del self.attached_sessions[sid]
+            if sid:
+                self.network_enabled_sessions.discard(sid)
         elif method == "Runtime.exceptionThrown":
             ex = params.get("exceptionDetails", {})
             self.runtime_exceptions.append(
                 {
-                    "target": self.attached_sessions.get(session_id, "page"),
+                    "target": self._resolve_target_url(session_id),
                     "text": ex.get("text", ""),
                     "description": ex.get("exception", {}).get("description", ""),
                 }
             )
         elif method == "Runtime.consoleAPICalled":
+            target_url = self._resolve_target_url(session_id)
+            args = [
+                a.get("value") if a.get("value") is not None else (a.get("description") or "")
+                for a in params.get("args", [])
+            ]
+            if target_url.startswith("chrome-extension://"):
+                self.extension_logs.append(
+                    {
+                        "target": target_url,
+                        "type": params.get("type", ""),
+                        "text": " ".join(str(x) for x in args),
+                    }
+                )
             if params.get("type") == "error":
-                args = [
-                    a.get("value") or a.get("description") or ""
-                    for a in params.get("args", [])
-                ]
                 self.console_errors.append(
                     {
-                        "target": self.attached_sessions.get(session_id, "page"),
+                        "target": target_url,
                         "args": args,
                     }
                 )
         elif method == "Log.entryAdded":
+            target_url = self._resolve_target_url(session_id)
             entry = params.get("entry", {})
+            if target_url.startswith("chrome-extension://"):
+                self.extension_logs.append(
+                    {
+                        "target": target_url,
+                        "type": entry.get("level", ""),
+                        "text": f"{entry.get('text', '')} {entry.get('url', '')}".strip(),
+                    }
+                )
             if entry.get("level") == "error":
                 self.console_errors.append(
                     {
-                        "target": self.attached_sessions.get(session_id, "page"),
+                        "target": target_url,
                         "args": [entry.get("text", ""), entry.get("url", "")],
+                    }
+                )
+        elif method == "Network.requestWillBeSent":
+            target_url = self._resolve_target_url(session_id)
+            if target_url.startswith("chrome-extension://"):
+                req_id = params.get("requestId", "")
+                req = params.get("request", {})
+                url = req.get("url", "")
+                method_name = req.get("method", "")
+                req_type = params.get("type", "")
+                self._ext_req_map[(session_id, req_id)] = {
+                    "url": url,
+                    "method": method_name,
+                    "target": target_url,
+                    "type": req_type,
+                }
+                url_l = url.lower()
+                is_http = url_l.startswith("http://") or url_l.startswith("https://")
+                is_local = bool(re.match(r"^https?://(127\.0\.0\.1|localhost)(:|/|$)", url_l))
+                if is_http and not is_local:
+                    self.extension_external_requests.append(
+                        {
+                            "target": target_url,
+                            "url": url,
+                            "method": method_name,
+                            "type": req_type,
+                        }
+                    )
+        elif method == "Network.responseReceived":
+            target_url = self._resolve_target_url(session_id)
+            if target_url.startswith("chrome-extension://"):
+                req_id = params.get("requestId", "")
+                resp = params.get("response", {})
+                req_info = self._ext_req_map.get((session_id, req_id), {})
+                resp_url = resp.get("url") or req_info.get("url", "")
+                status = int(resp.get("status", 0) or 0)
+                if status >= 400:
+                    self.extension_http_errors.append(
+                        {
+                            "target": target_url,
+                            "url": resp_url,
+                            "status": status,
+                            "statusText": resp.get("statusText", ""),
+                            "type": params.get("type", ""),
+                        }
+                    )
+        elif method == "Network.loadingFailed":
+            target_url = self._resolve_target_url(session_id)
+            if target_url.startswith("chrome-extension://"):
+                req_id = params.get("requestId", "")
+                req_info = self._ext_req_map.get((session_id, req_id), {})
+                self.extension_network_failures.append(
+                    {
+                        "target": target_url,
+                        "url": req_info.get("url", ""),
+                        "errorText": params.get("errorText", ""),
+                        "blockedReason": params.get("blockedReason", ""),
+                        "canceled": bool(params.get("canceled", False)),
+                        "type": params.get("type", ""),
                     }
                 )
         elif method == "Fetch.requestPaused" and self.fetch_mock_html is not None:
@@ -663,7 +787,7 @@ def seek_and_wait_mask(cdp: CDPClient, t_sec: float, timeout_s: float = 10.0):
 def open_popup_session(cdp: CDPClient, dport: int, ext_id: str) -> tuple[str, CDPClient]:
     """Open popup.html in a top-level tab and attach a dedicated CDPClient to its target."""
     popup_url = f"chrome-extension://{ext_id}/popup.html"
-    res = cdp.call("Target.createTarget", {"url": popup_url})
+    res = cdp.call("Target.createTarget", {"url": "about:blank"})
     tid = res["targetId"]
 
     popup_ws_url = None
@@ -671,7 +795,7 @@ def open_popup_session(cdp: CDPClient, dport: int, ext_id: str) -> tuple[str, CD
         time.sleep(0.08)
         targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{dport}/json/list").read())
         for t in targets:
-            if t.get("id") == tid or t.get("url", "").startswith(popup_url):
+            if t.get("id") == tid:
                 popup_ws_url = t.get("webSocketDebuggerUrl")
                 break
         if popup_ws_url:
@@ -679,14 +803,19 @@ def open_popup_session(cdp: CDPClient, dport: int, ext_id: str) -> tuple[str, CD
     if not popup_ws_url:
         raise RuntimeError("Could not find popup.html target in /json/list")
 
-    p_cdp = CDPClient(popup_ws_url)
+    p_cdp = CDPClient(popup_ws_url, target_url=popup_url)
     p_cdp.call("Runtime.enable")
     p_cdp.call("Log.enable")
     p_cdp.call("Page.enable")
+    p_cdp.call("Network.enable")
+    p_cdp.call("Page.navigate", {"url": popup_url})
 
-    for _ in range(40):
+    for _ in range(50):
         p_cdp.pump(0.05)
-        ready = p_cdp.eval_js("document.readyState === 'complete'", await_promise=False)
+        ready = p_cdp.eval_js(
+            "location.href.startsWith('chrome-extension://') && document.readyState === 'complete'",
+            await_promise=False,
+        )
         if ready:
             break
     return tid, p_cdp
@@ -987,14 +1116,15 @@ def run_r3_checks(
         cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
         cdp.pump(0.2)
 
-        # Merge any popup console/runtime errors into main CDP lists
-        p_cdp.pump(0.1)
-        cdp.console_errors.extend(p_cdp.console_errors)
-        cdp.runtime_exceptions.extend(p_cdp.runtime_exceptions)
     finally:
-        p_cdp.close()
-        cdp.call("Target.closeTarget", {"targetId": popup_tid})
-        cdp.pump(0.1)
+        # Merge any popup console, runtime, and network events into main CDP lists before closing
+        try:
+            p_cdp.pump(0.1)
+            cdp.merge_from(p_cdp)
+        finally:
+            p_cdp.close()
+            cdp.call("Target.closeTarget", {"targetId": popup_tid})
+            cdp.pump(0.1)
 
     report["r3"] = r3_report
 
@@ -1296,15 +1426,88 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         if reen_stat["leak_pct"] > 0.25:
             failures.append(f"Re-enabling Hugo failed to hide lecturer cleanly: {reen_stat}")
 
+        # 5b) Non-Vacuous DISPOSE & Extension Zero-Network Isolation Check
+        seg_sessions = [
+            url for url in cdp.attached_sessions.values()
+            if url.startswith("chrome-extension://") and "segmenter.html" in url
+        ]
+        if not seg_sessions:
+            failures.append("Expected live segmenter.html CDP session before DISPOSE check")
+        else:
+            logs_before = len(cdp.extension_logs)
+            ready_before = int(cdp.eval_js("window.__hugoTestStats.segReadyCount", await_promise=False))
+            dispose_post = cdp.eval_js(
+                """(() => {
+                  const iframe = Array.from(document.querySelectorAll('iframe')).find(
+                    (el) => (el.getAttribute('src') || '').includes('segmenter.html')
+                  );
+                  if (!iframe || !iframe.contentWindow) return { ok: false, error: 'NO_SEGMENTER_IFRAME' };
+                  iframe.contentWindow.postMessage({ type: 'DISPOSE' }, new URL(iframe.src).origin);
+                  return { ok: true, src: iframe.src };
+                })()""",
+                await_promise=False,
+            )
+            close_logged = False
+            dispose_deadline = time.monotonic() + 3.0
+            while time.monotonic() < dispose_deadline:
+                cdp.pump(0.08)
+                new_logs = cdp.extension_logs[logs_before:]
+                if any("graph finished closing" in entry.get("text", "").lower() for entry in new_logs):
+                    close_logged = True
+                    break
+            # Allow any async post-close telemetry attempts to surface on Network.*
+            cdp.pump(0.35)
+
+            # Trigger re-init on the same segmenter iframe via seek and verify SEGMENTER_READY + clean mask
+            seek_and_wait_mask(cdp, 0.82)
+            ready_after = int(cdp.eval_js("window.__hugoTestStats.segReadyCount", await_promise=False))
+            post_dispose_rgb = capture_player_rgb(cdp)
+            post_dispose_stat = analyze_stationary_frame(
+                post_dispose_rgb, clean_board_rgb, m_stat, sprite_alpha, shadow_alpha
+            )
+            report["dispose_isolation"] = {
+                "post_result": dispose_post,
+                "close_logged": close_logged,
+                "ready_before": ready_before,
+                "ready_after": ready_after,
+                "reinit_leak_pct": post_dispose_stat["leak_pct"],
+            }
+            if not dispose_post or not dispose_post.get("ok"):
+                failures.append(f"DISPOSE postMessage failed: {dispose_post}")
+            if not close_logged and ready_after <= ready_before:
+                failures.append(
+                    f"DISPOSE did not close/re-init segmenter (close_logged={close_logged}, ready={ready_before}->{ready_after})"
+                )
+            if ready_after <= ready_before:
+                failures.append(
+                    f"Expected SEGMENTER_READY after DISPOSE re-init (ready={ready_before}->{ready_after})"
+                )
+            if post_dispose_stat["leak_pct"] > 0.25:
+                failures.append(f"Post-DISPOSE re-init failed to hide lecturer cleanly: {post_dispose_stat}")
+
         # 6) R3 Student Lecture Features (Snapshot, Zoom/Pan, Peek, Bookmarks, Notes, Seek)
         if not skip_r3:
             run_r3_checks(cdp, dport, ext_id, meta, clean_board_rgb, sprite_alpha, shadow_alpha, failures, report)
 
-        # 7) Console & Uncaught Exception Gate
+        # 7) Console, Extension Network Isolation & Uncaught Exception Gate
         report["console_errors"] = cdp.console_errors
         report["runtime_exceptions"] = cdp.runtime_exceptions
         report["segmenter_errors"] = stats_final.get("segErrorMessages", [])
+        report["extension_network"] = {
+            "observed_extension_targets": sorted(cdp.observed_extension_targets),
+            "external_requests": cdp.extension_external_requests,
+            "loading_failed": cdp.extension_network_failures,
+            "http_errors": cdp.extension_http_errors,
+        }
 
+        if not cdp.observed_extension_targets:
+            failures.append("No chrome-extension:// targets observed by CDP Network monitor")
+        if cdp.extension_external_requests:
+            failures.append(f"Extension initiated external network requests: {cdp.extension_external_requests}")
+        if cdp.extension_network_failures:
+            failures.append(f"Extension network loading failures detected: {cdp.extension_network_failures}")
+        if cdp.extension_http_errors:
+            failures.append(f"Extension HTTP >= 400 responses detected: {cdp.extension_http_errors}")
         if cdp.console_errors:
             failures.append(f"Console errors detected: {cdp.console_errors}")
         if cdp.runtime_exceptions:

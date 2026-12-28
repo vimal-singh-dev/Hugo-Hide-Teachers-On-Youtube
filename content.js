@@ -1195,11 +1195,14 @@
     stopLoop();
 
     if (segIframe) {
-      try {
-        segIframe.contentWindow?.postMessage({ type: "DISPOSE" }, EXTENSION_ORIGIN);
-      } catch (_) {}
-      segIframe.remove();
+      const oldIframe = segIframe;
       segIframe = null;
+      try {
+        oldIframe.contentWindow?.postMessage({ type: "DISPOSE" }, EXTENSION_ORIGIN);
+      } catch (_) {}
+      setTimeout(() => {
+        oldIframe.remove();
+      }, 50);
     }
 
     segReady = false;
@@ -1234,6 +1237,7 @@
 
   window.addEventListener("message", (event) => {
     if (event.origin !== EXTENSION_ORIGIN) return;
+    if (!segIframe || (event.source && event.source !== segIframe.contentWindow)) return;
     const data = event.data;
     if (!data || !data.type) return;
 

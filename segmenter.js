@@ -1,13 +1,65 @@
-import { FilesetResolver, ImageSegmenter } from "./lib/mediapipe/vision_bundle.mjs";
-
 const ALLOWED_ORIGIN = "https://www.youtube.com";
+const BLOCKED_FETCH_MESSAGE = "External network requests are disabled in Hugo.";
 
 let segmenter = null;
 let personIsInverted = false;
 let initPromise = null;
 let disposed = false;
+let initGeneration = 0;
+let networkGuardInstalled = false;
+let visionModulePromise = null;
 
-function createSegmenter(vision, modelPath, delegate) {
+function installNetworkGuard() {
+  if (networkGuardInstalled) return;
+  networkGuardInstalled = true;
+
+  const originalFetch = globalThis.fetch?.bind(globalThis);
+  globalThis.fetch = function guardedFetch(input, init) {
+    const rawUrl = input instanceof Request ? input.url : String(input ?? "");
+    let url;
+    try {
+      url = new URL(rawUrl, location.href);
+    } catch (_) {
+      return Promise.reject(new TypeError(BLOCKED_FETCH_MESSAGE));
+    }
+
+    if (url.origin === "https://odml.pa.googleapis.com") {
+      return Promise.resolve(new Response("", { status: 200, statusText: "OK" }));
+    }
+
+    if (
+      url.origin === location.origin ||
+      url.protocol === "blob:" ||
+      url.protocol === "data:"
+    ) {
+      if (!originalFetch) {
+        return Promise.reject(new TypeError(BLOCKED_FETCH_MESSAGE));
+      }
+      return originalFetch(input, init);
+    }
+
+    return Promise.reject(new TypeError(BLOCKED_FETCH_MESSAGE));
+  };
+}
+
+function loadVisionModule() {
+  installNetworkGuard();
+  if (!visionModulePromise) {
+    visionModulePromise = import("./lib/mediapipe/vision_bundle.mjs").catch((err) => {
+      visionModulePromise = null;
+      throw err;
+    });
+  }
+  return visionModulePromise;
+}
+
+function postToParent(message) {
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(message, ALLOWED_ORIGIN);
+  }
+}
+
+function createSegmenter(ImageSegmenter, vision, modelPath, delegate) {
   return ImageSegmenter.createFromOptions(vision, {
     baseOptions: {
       modelAssetPath: modelPath,
@@ -24,22 +76,26 @@ async function initSegmenter() {
   if (initPromise) return initPromise;
 
   disposed = false;
+  const generation = ++initGeneration;
   initPromise = (async () => {
+    const { FilesetResolver, ImageSegmenter } = await loadVisionModule();
+    if (disposed || generation !== initGeneration) return null;
+
     const wasmPath = chrome.runtime.getURL("lib/mediapipe/wasm");
     const modelPath = chrome.runtime.getURL("lib/models/selfie_segmenter.tflite");
 
     const vision = await FilesetResolver.forVisionTasks(wasmPath);
-    if (disposed) return null;
+    if (disposed || generation !== initGeneration) return null;
 
     let created = null;
     try {
-      created = await createSegmenter(vision, modelPath, "GPU");
+      created = await createSegmenter(ImageSegmenter, vision, modelPath, "GPU");
     } catch (gpuErr) {
       console.warn("[Hugo Segmenter] GPU delegate unavailable, falling back to CPU:", gpuErr);
-      created = await createSegmenter(vision, modelPath, "CPU");
+      created = await createSegmenter(ImageSegmenter, vision, modelPath, "CPU");
     }
 
-    if (disposed) {
+    if (disposed || generation !== initGeneration) {
       try {
         created?.close?.();
       } catch (_) {}
@@ -54,17 +110,19 @@ async function initSegmenter() {
       personIsInverted = true;
     }
 
-    window.parent.postMessage({ type: "SEGMENTER_READY" }, ALLOWED_ORIGIN);
+    postToParent({ type: "SEGMENTER_READY" });
     return segmenter;
   })().catch((err) => {
-    initPromise = null;
-    segmenter = null;
-    if (!disposed) {
+    if (generation === initGeneration) {
+      initPromise = null;
+      segmenter = null;
+    }
+    if (!disposed && generation === initGeneration) {
       console.error("[Hugo Segmenter] Initialization failed:", err);
-      window.parent.postMessage(
-        { type: "SEGMENTER_ERROR", message: err?.message || String(err) },
-        ALLOWED_ORIGIN
-      );
+      postToParent({
+        type: "SEGMENTER_ERROR",
+        message: err?.message || String(err),
+      });
     }
     throw err;
   });
@@ -74,6 +132,7 @@ async function initSegmenter() {
 
 function disposeSegmenter() {
   disposed = true;
+  initGeneration++;
   if (segmenter) {
     try {
       segmenter.close?.();
@@ -83,6 +142,8 @@ function disposeSegmenter() {
   initPromise = null;
   personIsInverted = false;
 }
+
+window.addEventListener("pagehide", disposeSegmenter);
 
 // Start loading immediately when iframe mounts.
 initSegmenter().catch(() => {});
