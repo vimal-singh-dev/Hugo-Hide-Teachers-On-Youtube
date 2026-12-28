@@ -102,6 +102,9 @@
   let latestRawMask = null;
   let latestMaskW = 0;
   let latestMaskH = 0;
+  let prevSmoothedMask = null;
+  let prevSmoothedW = 0;
+  let prevSmoothedH = 0;
   let hasMask = false;
   let noMaskSinceTime = 0;
   let lastSegSendTime = 0;
@@ -217,6 +220,9 @@
     latestRawMask = null;
     latestMaskW = 0;
     latestMaskH = 0;
+    prevSmoothedMask = null;
+    prevSmoothedW = 0;
+    prevSmoothedH = 0;
     lastSegSendTime = 0;
     lastUploadedTime = -1;
     boardInitialized = false;
@@ -557,12 +563,14 @@
 
       vec3 cSum = vec3(0.0);
       float cWSum = 0.0;
+      vec3 cFallbackSum = vec3(0.0);
       vec2 coarse[4] = vec2[4](
         vec2(0.04, 0.92), vec2(0.96, 0.92),
         vec2(0.04, 0.12), vec2(0.96, 0.12)
       );
       for (int i = 0; i < 4; i++) {
         vec4 s = texture(u_clean, coarse[i]);
+        cFallbackSum += s.rgb;
         if (s.a > 0.95) {
           cSum += s.rgb;
           cWSum += 1.0;
@@ -573,7 +581,7 @@
         return;
       }
 
-      fragColor = vec4(0.93, 0.94, 0.95, 1.0);
+      fragColor = vec4(cFallbackSum * 0.25, 1.0);
     }
   `;
 
@@ -593,13 +601,13 @@
     out vec4 fragColor;
 
     vec3 blurredHold(vec2 uv) {
-      vec2 stepUv = u_texelSize * 12.0;
+      vec2 stepUv = u_texelSize * 8.0;
       vec3 acc = texture(u_video, uv).rgb;
       acc += texture(u_video, clamp(uv + vec2(stepUv.x, 0.0), 0.0, 1.0)).rgb;
       acc += texture(u_video, clamp(uv - vec2(stepUv.x, 0.0), 0.0, 1.0)).rgb;
       acc += texture(u_video, clamp(uv + vec2(0.0, stepUv.y), 0.0, 1.0)).rgb;
       acc += texture(u_video, clamp(uv - vec2(0.0, stepUv.y), 0.0, 1.0)).rgb;
-      return mix(acc * 0.2, vec3(0.94, 0.95, 0.96), 0.72);
+      return acc * 0.2;
     }
 
     void main() {
@@ -621,21 +629,27 @@
       float mSoft = maskRgb.g;
       float mWide = maskRgb.b;
 
-      vec3 boardRgb = clean.a > 0.95 ? clean.rgb : texture(u_inpaint, zUv).rgb;
+      vec3 inpaintRgb = texture(u_inpaint, zUv).rgb;
+      vec3 boardRgb = mix(inpaintRgb, clean.rgb, smoothstep(0.65, 0.98, clean.a));
 
       if (u_teacherOpacity <= 0.001) {
-        float core = step(0.05, mDilated);
+        // Smooth feathered silhouette eliminates jagged edges and white-pixel flicker
+        float core = max(smoothstep(0.04, 0.34, mSoft), smoothstep(0.18, 0.52, mDilated));
         float hideFactor = core;
 
         if (mWide > 0.02) {
+          float wideGate = smoothstep(0.02, 0.22, mWide);
           if (clean.a > 0.95) {
             const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+            float diff = length(cur.rgb - clean.rgb);
             float lumDrop = dot(clean.rgb, LUMA) - dot(cur.rgb, LUMA);
-            if (length(cur.rgb - clean.rgb) > 0.045 || lumDrop > 0.035) {
-              hideFactor = 1.0;
-            }
-          } else if (length(cur.rgb - boardRgb) > 0.03) {
-            hideFactor = 1.0;
+            // Smooth deadzone suppresses compression noise while catching cast shadows & motion lag
+            float diffGate = max(smoothstep(0.04, 0.10, diff), smoothstep(0.03, 0.075, lumDrop));
+            hideFactor = max(hideFactor, wideGate * diffGate);
+          } else {
+            float diff = length(cur.rgb - boardRgb);
+            float strongWide = smoothstep(0.12, 0.45, mWide);
+            hideFactor = max(hideFactor, strongWide * smoothstep(0.08, 0.22, diff));
           }
         }
 
@@ -643,7 +657,7 @@
         return;
       }
 
-      float alpha = smoothstep(0.08, 0.45, mSoft);
+      float alpha = smoothstep(0.05, 0.42, mSoft);
       float hideFactor = alpha * (1.0 - u_teacherOpacity);
       fragColor = vec4(mix(cur.rgb, boardRgb, hideFactor), 1.0);
     }
@@ -866,6 +880,10 @@
       {
         maskExpansion: settings.maskExpansion,
         isFullHide,
+        despeckle: true,
+        despeckleSupportConf: 42,
+        blurRadius: 2,
+        smoothPasses: 2,
         dilateMinConf: isFullHide ? 64 : 0,
         wideRadius,
         wideMinConf: 112,
@@ -1212,6 +1230,9 @@
     latestRawMask = null;
     latestMaskW = 0;
     latestMaskH = 0;
+    prevSmoothedMask = null;
+    prevSmoothedW = 0;
+    prevSmoothedH = 0;
     hasMask = false;
     noMaskSinceTime = 0;
     lastSegSendTime = 0;
@@ -1286,7 +1307,23 @@
         return;
       }
 
-      latestRawMask = mask;
+      const len = width * height;
+      if (!prevSmoothedMask || prevSmoothedW !== width || prevSmoothedH !== height) {
+        prevSmoothedMask = new Uint8Array(len);
+        prevSmoothedMask.set(mask);
+        prevSmoothedW = width;
+        prevSmoothedH = height;
+      } else {
+        globalThis.HugoMaskUtils.smoothMaskTemporal(
+          mask,
+          prevSmoothedMask,
+          prevSmoothedMask,
+          len,
+          { attack: 0.78, release: 0.62, snapDelta: 80 }
+        );
+      }
+
+      latestRawMask = prevSmoothedMask;
       latestMaskW = width;
       latestMaskH = height;
       hasMask = true;
@@ -1710,6 +1747,9 @@
       latestRawMask = null;
       latestMaskW = 0;
       latestMaskH = 0;
+      prevSmoothedMask = null;
+      prevSmoothedW = 0;
+      prevSmoothedH = 0;
       lastSegSendTime = 0;
       lastUploadedTime = -1;
       boardInitialized = false;
@@ -1762,6 +1802,9 @@
       latestRawMask = null;
       latestMaskW = 0;
       latestMaskH = 0;
+      prevSmoothedMask = null;
+      prevSmoothedW = 0;
+      prevSmoothedH = 0;
       lastSegSendTime = 0;
       boardInitialized = false;
       forceResetNextFrame = true;

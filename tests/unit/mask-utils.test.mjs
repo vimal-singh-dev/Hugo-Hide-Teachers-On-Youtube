@@ -267,3 +267,44 @@ test("packMaskRgb honors dilateMinConf and wideMinConf confidence thresholds", (
   assert.equal(res.rgb[highWideIdx], 0, "Outside dilateR=2");
   assert.equal(res.rgb[highWideIdx + 2], 220, "Expected conf >= wideMinConf to dilate to wideRadius");
 });
+
+test("despeckleMask removes isolated 1px speckles while preserving connected person regions", () => {
+  const w = 12;
+  const h = 10;
+  const src = new Uint8Array(w * h);
+
+  // Isolated 1px speckle
+  src[2 * w + 2] = 200;
+
+  // Connected 2x2 block (person core)
+  src[6 * w + 6] = 220;
+  src[6 * w + 7] = 220;
+  src[7 * w + 6] = 220;
+  src[7 * w + 7] = 220;
+
+  const out = new Uint8Array(w * h);
+  maskUtils.despeckleMask(src, out, w, h, 42);
+
+  assert.equal(out[2 * w + 2], 0, "Isolated speckle should be zeroed");
+  assert.equal(out[6 * w + 6], 220, "Connected region should remain intact");
+  assert.equal(out[7 * w + 7], 220, "Connected region should remain intact");
+});
+
+test("smoothMaskTemporal applies fast attack on large jumps and gentle release on drops", () => {
+  const prev = new Uint8Array([200, 100, 10]);
+  const cur = new Uint8Array([100, 140, 220]);
+  const out = new Uint8Array(3);
+
+  maskUtils.smoothMaskTemporal(cur, prev, out, 3, {
+    attack: 0.7,
+    release: 0.4,
+    snapDelta: 90,
+  });
+
+  // Drop 200 -> 100: 200 + (-100)*0.4 = 160
+  assert.equal(out[0], 160);
+  // Moderate rise 100 -> 140: 100 + 40*0.7 = 128
+  assert.equal(out[1], 128);
+  // Large jump 10 -> 220 (>= snapDelta 90): snaps to 220
+  assert.equal(out[2], 220);
+});

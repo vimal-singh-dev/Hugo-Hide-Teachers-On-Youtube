@@ -197,6 +197,95 @@
   }
 
   /**
+   * Suppresses isolated 1-pixel false-positive speckles (4-neighbor support check)
+   * before dilation so noisy MediaPipe pixels do not expand into flickering blocks.
+   */
+  function despeckleMask(src, dst, width, height, minSupportConf, scratch) {
+    if (width <= 0 || height <= 0) return dst;
+    const len = width * height;
+    if (width < 3 || height < 3) {
+      copyBytes(src, dst, len);
+      return dst;
+    }
+
+    const supportThresh = Number.isFinite(minSupportConf) ? minSupportConf : 40;
+    const sc = ensureSeparableScratch(scratch, width, height);
+    const tmp = src === dst ? sc.buf : src;
+    if (src === dst) {
+      copyBytes(src, tmp, len);
+    }
+
+    // Copy border rows/cols as-is, filter interior
+    for (let x = 0; x < width; x++) {
+      dst[x] = tmp[x];
+      dst[(height - 1) * width + x] = tmp[(height - 1) * width + x];
+    }
+
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      dst[row] = tmp[row];
+      dst[row + width - 1] = tmp[row + width - 1];
+      for (let x = 1; x < width - 1; x++) {
+        const idx = row + x;
+        const v = tmp[idx];
+        if (v === 0) {
+          dst[idx] = 0;
+          continue;
+        }
+        let neighbors = 0;
+        if (tmp[idx - 1] >= supportThresh) neighbors++;
+        if (tmp[idx + 1] >= supportThresh) neighbors++;
+        if (tmp[idx - width] >= supportThresh) neighbors++;
+        if (tmp[idx + width] >= supportThresh) neighbors++;
+        if (neighbors >= 2) {
+          dst[idx] = v;
+        } else if (neighbors === 1) {
+          dst[idx] = v >> 1;
+        } else {
+          dst[idx] = 0;
+        }
+      }
+    }
+
+    return dst;
+  }
+
+  /**
+   * Asymmetric temporal EMA smoothing across mask frames:
+   * fast attack when person confidence rises (prevents motion leaks),
+   * gentle release when confidence drops (eliminates edge shimmer/flicker).
+   */
+  function smoothMaskTemporal(cur, prev, dst, len, options) {
+    if (!cur || !dst || len <= 0) return dst;
+    if (!prev || prev.length !== len) {
+      copyBytes(cur, dst, len);
+      return dst;
+    }
+
+    const opts = options || {};
+    const attack = Number.isFinite(opts.attack) ? opts.attack : 0.78;
+    const release = Number.isFinite(opts.release) ? opts.release : 0.62;
+    const snapDelta = Number.isFinite(opts.snapDelta) ? opts.snapDelta : 80;
+
+    for (let i = 0; i < len; i++) {
+      const c = cur[i];
+      const p = prev[i];
+      const diff = c - p;
+      if (diff >= snapDelta) {
+        dst[i] = c;
+      } else if (diff >= 0) {
+        dst[i] = Math.round(p + diff * attack);
+      } else if (c < 20 && p < 55) {
+        // Snap low-confidence tails to zero so uncovered board updates promptly
+        dst[i] = c;
+      } else {
+        dst[i] = Math.round(p + diff * release);
+      }
+    }
+    return dst;
+  }
+
+  /**
    * Packs 3-channel RGB8 mask [m_dilated, m_soft, m_wide] into a reused Uint8Array(width * height * 3).
    * Reuses all intermediate buffers inside scratch; allocates/resizes only when (width, height) changes.
    */
@@ -211,6 +300,14 @@
       Number.isFinite(opts.wideRadius) && opts.wideRadius >= radii.dilateR
         ? Math.floor(opts.wideRadius)
         : radii.wideR;
+    const effectiveBlurR =
+      Number.isFinite(opts.blurRadius) && opts.blurRadius >= 0
+        ? Math.floor(opts.blurRadius)
+        : radii.blurR;
+    const smoothPasses =
+      Number.isFinite(opts.smoothPasses) && opts.smoothPasses >= 1
+        ? Math.min(3, Math.floor(opts.smoothPasses))
+        : 1;
     const wideMinConf =
       Number.isFinite(opts.wideMinConf) && opts.wideMinConf > 0
         ? Math.min(255, Math.floor(opts.wideMinConf))
@@ -226,6 +323,7 @@
     if (
       sc.width !== width ||
       sc.height !== height ||
+      !sc.cleanRaw ||
       !sc.dilated ||
       !sc.soft ||
       !sc.wide ||
@@ -235,6 +333,7 @@
     ) {
       sc.width = width;
       sc.height = height;
+      sc.cleanRaw = new Uint8Array(len);
       sc.dilated = new Uint8Array(len);
       sc.soft = new Uint8Array(len);
       sc.wide = new Uint8Array(len);
@@ -246,27 +345,36 @@
       sc.work = ensureSeparableScratch(sc.work, width, height);
     }
 
+    let sourceMask = rawMask;
+    if (opts.despeckle) {
+      despeckleMask(rawMask, sc.cleanRaw, width, height, opts.despeckleSupportConf, sc.work);
+      sourceMask = sc.cleanRaw;
+    }
+
     if (dilateMinConf > 0) {
       const dSeed = sc.dilateSeed;
       for (let i = 0; i < len; i++) {
-        const v = rawMask[i];
+        const v = sourceMask[i];
         dSeed[i] = v >= dilateMinConf ? v : 0;
       }
       dilateMaskSeparable(dSeed, sc.dilated, width, height, radii.dilateR, sc.work);
     } else {
-      dilateMaskSeparable(rawMask, sc.dilated, width, height, radii.dilateR, sc.work);
+      dilateMaskSeparable(sourceMask, sc.dilated, width, height, radii.dilateR, sc.work);
     }
-    boxBlurSeparable(sc.dilated, sc.soft, width, height, radii.blurR, sc.work);
+    boxBlurSeparable(sc.dilated, sc.soft, width, height, effectiveBlurR, sc.work);
+    for (let p = 1; p < smoothPasses; p++) {
+      boxBlurSeparable(sc.soft, sc.soft, width, height, effectiveBlurR, sc.work);
+    }
 
     if (wideMinConf > 0) {
       const seed = sc.wideSeed;
       for (let i = 0; i < len; i++) {
-        const v = rawMask[i];
+        const v = sourceMask[i];
         seed[i] = v >= wideMinConf ? v : 0;
       }
       dilateMaskSeparable(seed, sc.wide, width, height, effectiveWideR, sc.work);
     } else {
-      dilateMaskSeparable(rawMask, sc.wide, width, height, effectiveWideR, sc.work);
+      dilateMaskSeparable(sourceMask, sc.wide, width, height, effectiveWideR, sc.work);
     }
 
     const dilated = sc.dilated;
@@ -289,7 +397,7 @@
       radii: {
         dilateR: radii.dilateR,
         wideR: effectiveWideR,
-        blurR: radii.blurR,
+        blurR: effectiveBlurR,
       },
     };
   }
@@ -298,6 +406,8 @@
     computeDilateRadius,
     dilateMaskSeparable,
     boxBlurSeparable,
+    despeckleMask,
+    smoothMaskTemporal,
     packMaskRgb,
   };
 });
