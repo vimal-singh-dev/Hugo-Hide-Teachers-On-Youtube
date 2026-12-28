@@ -673,6 +673,7 @@ def analyze_left_board_preservation(captured_rgb: np.ndarray, clean_board_rgb: n
 
 
 def capture_player_rgb(cdp: CDPClient, save_path: Path | None = None) -> np.ndarray:
+    cdp.call("Page.bringToFront")
     res = cdp.call(
         "Page.captureScreenshot",
         {
@@ -849,6 +850,8 @@ def run_r3_checks(
     popup_tid, p_cdp = open_popup_session(cdp, dport, ext_id)
     try:
         p_cdp.pump(0.25)
+        cdp.call("Page.bringToFront")
+        cdp.pump(0.1)
 
         # 0) Check popup container height (< 560px) on Controls tab
         controls_h = p_cdp.eval_js(
