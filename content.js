@@ -62,7 +62,11 @@
   let blitUniformTex = null;
   let inpaintUniforms = null;
   let videoTex = null;
+  let videoTexW = 0;
+  let videoTexH = 0;
   let maskTex = null;
+  let maskTexW = 0;
+  let maskTexH = 0;
   let pendingSegTex = null;
   let pendingSegFbo = null;
   let inpaintTex = null;
@@ -842,7 +846,11 @@
     blitUniformTex = null;
     inpaintUniforms = null;
     videoTex = null;
+    videoTexW = 0;
+    videoTexH = 0;
     maskTex = null;
+    maskTexW = 0;
+    maskTexH = 0;
     pendingSegTex = null;
     pendingSegFbo = null;
     inpaintTex = null;
@@ -962,6 +970,21 @@
     return true;
   }
 
+  function uploadVideoToTexture() {
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, videoTex);
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    if (videoTexW === vw && videoTexH === vh && vw > 0 && vh > 0) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+      videoTexW = vw;
+      videoTexH = vh;
+    }
+  }
+
   function ensureCleanBuffers(w, h) {
     if (texW === w && texH === h) return;
     texW = w;
@@ -1024,17 +1047,33 @@
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, maskTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGB8,
-      packed.width,
-      packed.height,
-      0,
-      gl.RGB,
-      gl.UNSIGNED_BYTE,
-      packed.rgb
-    );
+    if (maskTexW === packed.width && maskTexH === packed.height) {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        packed.width,
+        packed.height,
+        gl.RGB,
+        gl.UNSIGNED_BYTE,
+        packed.rgb
+      );
+    } else {
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGB8,
+        packed.width,
+        packed.height,
+        0,
+        gl.RGB,
+        gl.UNSIGNED_BYTE,
+        packed.rgb
+      );
+      maskTexW = packed.width;
+      maskTexH = packed.height;
+    }
   }
 
   function runCleanUpdatePass(sourceVideoTex) {
@@ -1182,10 +1221,7 @@
 
     // Ensure videoTex holds current video frame & check CORS pixel access
     try {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, videoTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+      uploadVideoToTexture();
       lastUploadedTime = videoEl.currentTime;
       lastUploadedSrc = videoEl.currentSrc || videoEl.src || "";
     } catch (err) {
@@ -1465,7 +1501,9 @@
       updateSmartVisibilityFromVideo(latestRawMask, latestMaskW, latestMaskH);
       uploadPackedMask(latestRawMask, latestMaskW, latestMaskH);
       runCleanUpdatePass(pendingSegTex);
-      runInpaintPass();
+      if (!isPeeking && (!settings.smartVisibility || smartCurrentOpacity < 0.999)) {
+        runInpaintPass();
+      }
       runCompositePass();
     }
   });
@@ -1916,10 +1954,7 @@
 
     if (!canSkipUpload) {
       try {
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, videoTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+        uploadVideoToTexture();
         lastUploadedTime = curTime;
         lastUploadedSrc = currentSrc;
       } catch (err) {
@@ -2018,6 +2053,8 @@
   const TIMELINE_SIG_H = 9;
   let timelineCanvas = null;
   let timelineCtx = null;
+  let timelineImgData = null;
+  let timelineReadBuf = null;
   let lastTimelineCheckTime = 0;
   let lastTimelineSig = null;
   let lastTimelineVideoTime = -10;
@@ -2140,11 +2177,11 @@
       return { ok: false, error: "Board buffer not ready yet." };
     }
 
-    ensureSnapshotBuffers(texW, texH);
+    ensureSnapshotBuffers(TIMELINE_W, TIMELINE_H);
     runCompositePass({
       targetFbo: snapshotFbo,
-      viewportW: texW,
-      viewportH: texH,
+      viewportW: TIMELINE_W,
+      viewportH: TIMELINE_H,
       teacherOpacity: 0.0,
       zoom: 1.0,
       panX: 0.0,
@@ -2156,26 +2193,23 @@
       timelineCanvas.width = TIMELINE_W;
       timelineCanvas.height = TIMELINE_H;
       timelineCtx = timelineCanvas.getContext("2d");
+      timelineImgData = timelineCtx.createImageData(TIMELINE_W, TIMELINE_H);
+      timelineReadBuf = new Uint8Array(TIMELINE_W * TIMELINE_H * 4);
     }
 
-    const tmpCanvas = document.createElement("canvas");
-    tmpCanvas.width = texW;
-    tmpCanvas.height = texH;
-    const tmpCtx = tmpCanvas.getContext("2d");
-    const rawPixels = new Uint8Array(texW * texH * 4);
     gl.bindFramebuffer(gl.FRAMEBUFFER, snapshotFbo);
-    gl.readPixels(0, 0, texW, texH, gl.RGBA, gl.UNSIGNED_BYTE, rawPixels);
+    gl.readPixels(0, 0, TIMELINE_W, TIMELINE_H, gl.RGBA, gl.UNSIGNED_BYTE, timelineReadBuf);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    const imgData = tmpCtx.createImageData(texW, texH);
-    const dst = imgData.data;
-    const rowBytes = texW * 4;
-    for (let y = 0; y < texH; y++) {
-      dst.set(rawPixels.subarray((texH - 1 - y) * rowBytes, (texH - y) * rowBytes), y * rowBytes);
+    const dst = timelineImgData.data;
+    const rowBytes = TIMELINE_W * 4;
+    for (let y = 0; y < TIMELINE_H; y++) {
+      dst.set(
+        timelineReadBuf.subarray((TIMELINE_H - 1 - y) * rowBytes, (TIMELINE_H - y) * rowBytes),
+        y * rowBytes
+      );
     }
-    tmpCtx.putImageData(imgData, 0, 0);
-
-    timelineCtx.drawImage(tmpCanvas, 0, 0, TIMELINE_W, TIMELINE_H);
+    timelineCtx.putImageData(timelineImgData, 0, 0);
     const sig = computeThumbSignature(timelineCtx, TIMELINE_W, TIMELINE_H);
     const curTime = videoEl.currentTime || 0;
 
