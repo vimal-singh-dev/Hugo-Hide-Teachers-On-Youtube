@@ -1261,6 +1261,21 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         report["video_duration"] = round(float(duration), 3)
 
         seek_video(cdp, 0.8)
+        # Disable smartVisibility for raw full-hide R1/R2 pixel assertions
+        p_tid_init, p_cdp_init = open_popup_session(cdp, dport, ext_id)
+        try:
+            p_cdp_init.eval_js(
+                """(() => {
+                  const cb = document.querySelector('#smartVisibility');
+                  if (cb && cb.checked) cb.click();
+                })()""",
+                await_promise=False,
+            )
+            cdp.pump(0.15)
+        finally:
+            p_cdp_init.close()
+            cdp.call("Target.closeTarget", {"targetId": p_tid_init})
+
         cdp.eval_js("document.querySelector('.ytp-boardview-btn').click()", await_promise=False)
 
         # Wait for SEGMENTER_READY and drain its initial MASK_RESULT before seeking
@@ -1491,6 +1506,74 @@ def run_e2e(baseline_mode: bool = False, skip_r3: bool = False) -> int:
         # 6) R3 Student Lecture Features (Snapshot, Zoom/Pan, Peek, Bookmarks, Notes, Seek)
         if not skip_r3:
             run_r3_checks(cdp, dport, ext_id, meta, clean_board_rgb, sprite_alpha, shadow_alpha, failures, report)
+
+        # 6b) Smart Teacher Visibility E2E Check
+        p_tid_sv, p_cdp_sv = open_popup_session(cdp, dport, ext_id)
+        try:
+            p_cdp_sv.eval_js(
+                """(() => {
+                  const cb = document.querySelector('#smartVisibility');
+                  if (cb && !cb.checked) cb.click();
+                })()""",
+                await_promise=False,
+            )
+            cdp.pump(0.15)
+            seek_and_wait_mask(cdp, 0.8)
+            cdp.pump(0.25)
+            sv_seek_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
+            sv_status_occluded = p_cdp_sv.eval_js(
+                """new Promise(r => chrome.tabs.query({url: 'https://www.youtube.com/*'}, tabs => {
+                  chrome.tabs.sendMessage(tabs[0].id, {type: 'GET_STATUS'}, r);
+                }))""",
+                await_promise=True,
+            )
+            sv_occ_rgb = capture_player_rgb(cdp)
+            sv_m_occ = find_nearest_meta(meta["frames"], sv_seek_t)
+            sv_occ_res = analyze_stationary_frame(sv_occ_rgb, clean_board_rgb, sv_m_occ, sprite_alpha, shadow_alpha)
+
+            # Now play through walk (0.8s -> >= 4.4s) and keep playing while settling so fade completes
+            cdp.eval_js("document.querySelector('video.html5-main-video').play()", await_promise=False)
+            sv_status_visible = None
+            for _ in range(240):
+                cdp.pump(0.05)
+                cur_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
+                if cur_t >= 4.4:
+                    sv_status_visible = p_cdp_sv.eval_js(
+                        """new Promise(r => chrome.tabs.query({url: 'https://www.youtube.com/*'}, tabs => {
+                          chrome.tabs.sendMessage(tabs[0].id, {type: 'GET_STATUS'}, r);
+                        }))""",
+                        await_promise=True,
+                    )
+                    sv_state = (sv_status_visible or {}).get("smartVisibilityState", {})
+                    if not sv_state.get("teacherVisible") and sv_state.get("effectiveOpacity", 1) <= 0.001:
+                        break
+                if cur_t >= 5.85:
+                    break
+            cdp.eval_js("document.querySelector('video.html5-main-video').pause()", await_promise=False)
+            cdp.pump(0.15)
+            sv_post_t = cdp.eval_js("document.querySelector('video.html5-main-video').currentTime", await_promise=False)
+            sv_post_rgb = capture_player_rgb(cdp)
+            sv_m_post = find_nearest_meta(meta["frames"], sv_post_t)
+            sv_post_res = analyze_hide_region(sv_post_rgb, clean_board_rgb, sv_m_post, sprite_alpha, shadow_alpha)
+
+            report["smart_visibility"] = {
+                "occluded_status": sv_status_occluded.get("smartVisibilityState") if sv_status_occluded else None,
+                "occluded_teacher_pixels": sv_occ_res["occluded_leak_pixels"],
+                "settled_status": sv_status_visible.get("smartVisibilityState") if sv_status_visible else None,
+                "settled_leak_pct": sv_post_res["leak_pct"],
+            }
+
+            if not sv_status_occluded or not sv_status_occluded.get("smartVisibilityState", {}).get("teacherVisible"):
+                failures.append(f"Smart visibility should show teacher when board behind them is unseen: {sv_status_occluded}")
+            if sv_occ_res["occluded_leak_pixels"] < 5000:
+                failures.append(f"Smart visibility did not render teacher when occluded (occluded_leak_pixels={sv_occ_res['occluded_leak_pixels']})")
+            if not sv_status_visible or sv_status_visible.get("smartVisibilityState", {}).get("teacherVisible"):
+                failures.append(f"Smart visibility should hide teacher once board is visible and settled: {sv_status_visible}")
+            if sv_post_res["leak_pct"] > 0.3:
+                failures.append(f"Smart visibility failed to hide teacher after board became visible: {sv_post_res}")
+        finally:
+            p_cdp_sv.close()
+            cdp.call("Target.closeTarget", {"targetId": p_tid_sv})
 
         # 7) Console, Extension Network Isolation & Uncaught Exception Gate
         report["console_errors"] = cdp.console_errors

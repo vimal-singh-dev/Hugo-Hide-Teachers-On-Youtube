@@ -7,6 +7,7 @@
     maskExpansion: 6,
     boardUpdateSpeed: 0.35,
     autoSceneReset: true,
+    smartVisibility: true,
     autoPaceEnabled: false,
     autoPaceFastRate: 1.75,
     aiProvider: "gemini",
@@ -23,6 +24,7 @@
   const boardUpdateSpeed = document.getElementById("boardUpdateSpeed");
   const speedValue = document.getElementById("speedValue");
   const autoSceneReset = document.getElementById("autoSceneReset");
+  const smartVisibility = document.getElementById("smartVisibility");
   const autoPaceEnabled = document.getElementById("autoPaceEnabled");
   const autoPaceFastRate = document.getElementById("autoPaceFastRate");
   const resetBoardBtn = document.getElementById("resetBoardBtn");
@@ -95,6 +97,7 @@
     boardUpdateSpeed.value = speedPct;
     speedValue.textContent = `${speedPct}%`;
     autoSceneReset.checked = Boolean(s.autoSceneReset);
+    if (smartVisibility) smartVisibility.checked = s.smartVisibility !== false;
     if (autoPaceEnabled) autoPaceEnabled.checked = Boolean(s.autoPaceEnabled);
     if (autoPaceFastRate) autoPaceFastRate.value = String(s.autoPaceFastRate || 1.75);
     if (aiProviderSelect) aiProviderSelect.value = s.aiProvider || "gemini";
@@ -475,6 +478,12 @@
   autoSceneReset.addEventListener("change", () => {
     savePartial({ autoSceneReset: autoSceneReset.checked });
   });
+
+  if (smartVisibility) {
+    smartVisibility.addEventListener("change", () => {
+      savePartial({ smartVisibility: smartVisibility.checked });
+    });
+  }
 
   captureBoardBtn.addEventListener("click", async () => {
     setFeedback(controlsFeedback, "Capturing clean board...");

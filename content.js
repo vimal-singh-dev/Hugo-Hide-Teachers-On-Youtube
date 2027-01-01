@@ -8,6 +8,7 @@
     maskExpansion: 6,       // 0..20 px feather/dilation
     boardUpdateSpeed: 0.35, // 0.05..1.0
     autoSceneReset: true,
+    smartVisibility: true,  // auto-show teacher while board is unseen or writing/explaining
     autoPaceEnabled: false,
     autoPaceFastRate: 1.75,
   };
@@ -93,6 +94,19 @@
   const sceneCtx = sceneCanvas.getContext("2d", { willReadFrequently: true });
   let prevSceneData = null;
   let lastSceneCheckTime = 0;
+
+  // Smart teacher visibility (96x54 CPU analysis grid, zero per-frame allocations)
+  const SMART_W = 96;
+  const SMART_H = 54;
+  const smartCanvas = document.createElement("canvas");
+  smartCanvas.width = SMART_W;
+  smartCanvas.height = SMART_H;
+  const smartCtx = smartCanvas.getContext("2d", { willReadFrequently: true });
+  const smartLumaBuf = new Uint8Array(SMART_W * SMART_H);
+  const smartVisState = globalThis.HugoMaskUtils.createSmartVisibilityState(SMART_W, SMART_H);
+  let smartCurrentOpacity = 1.0;
+  let smartLastFadeTime = 0;
+  let smartFadeRaf = null;
 
   // Segmentation iframe & frame-paired mask pipeline
   let segIframe = null;
@@ -213,6 +227,67 @@
     return isPeeking;
   }
 
+  function resetSmartVisibility() {
+    if (smartFadeRaf !== null) {
+      cancelAnimationFrame(smartFadeRaf);
+      smartFadeRaf = null;
+    }
+    globalThis.HugoMaskUtils.resetSmartVisibilityState(smartVisState);
+    smartCurrentOpacity = settings.smartVisibility ? 1.0 : settings.teacherOpacity / 100;
+    smartLastFadeTime = performance.now();
+  }
+
+  function updateSmartVisibilityFromVideo(rawMask, maskW, maskH) {
+    if (!settings.smartVisibility || !rawMask || maskW <= 0 || maskH <= 0) return;
+    let lumaArg = null;
+    if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      try {
+        smartCtx.drawImage(videoEl, 0, 0, SMART_W, SMART_H);
+        const rgba = smartCtx.getImageData(0, 0, SMART_W, SMART_H).data;
+        const len = SMART_W * SMART_H;
+        for (let i = 0, p = 0; i < len; i++, p += 4) {
+          smartLumaBuf[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+        }
+        lumaArg = smartLumaBuf;
+      } catch {
+        lumaArg = null;
+      }
+    }
+    globalThis.HugoMaskUtils.updateSmartVisibilityState(
+      smartVisState,
+      rawMask,
+      maskW,
+      maskH,
+      lumaArg,
+      SMART_W,
+      SMART_H,
+      performance.now()
+    );
+  }
+
+  function getEffectiveTeacherOpacity() {
+    if (isPeeking) return 1.0;
+    const baseOpacity = settings.teacherOpacity / 100;
+    if (!settings.smartVisibility) return baseOpacity;
+    const target = smartVisState.teacherVisible ? 1.0 : baseOpacity;
+    const now = performance.now();
+    const dt = smartLastFadeTime > 0 ? Math.max(0, Math.min(120, now - smartLastFadeTime)) : 16;
+    smartLastFadeTime = now;
+    const alpha = Math.min(1.0, dt / 180);
+    smartCurrentOpacity += (target - smartCurrentOpacity) * alpha;
+    if (Math.abs(target - smartCurrentOpacity) < 0.025) {
+      smartCurrentOpacity = target;
+    } else if (smartFadeRaf === null && settings.enabled) {
+      smartFadeRaf = requestAnimationFrame(() => {
+        smartFadeRaf = null;
+        if (settings.enabled && settings.smartVisibility && gl && !gl.isContextLost() && texW > 0 && texH > 0) {
+          runCompositePass();
+        }
+      });
+    }
+    return smartCurrentOpacity;
+  }
+
   function invalidateAndResetBoard(notify = false) {
     minValidFrameId = frameCounter + 1;
     pendingSegFrameId = 0;
@@ -230,6 +305,7 @@
     boardInitialized = false;
     forceResetNextFrame = true;
     prevSceneData = null;
+    resetSmartVisibility();
 
     if (notify) showToast("Hugo: Board memory reset");
     if (settings.enabled && videoEl?.paused) {
@@ -257,11 +333,13 @@
     let maskOptionsChanged = false;
     let opacityChanged = false;
     let autoPaceChanged = false;
+    let smartVisChanged = false;
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in settings) {
         settings[key] = newValue;
         if (key === "enabled") enabledChanged = true;
         if (key === "teacherOpacity") opacityChanged = true;
+        if (key === "smartVisibility") smartVisChanged = true;
         if (key === "maskExpansion" || key === "teacherOpacity") {
           maskOptionsChanged = true;
         }
@@ -272,6 +350,12 @@
     }
     if (opacityChanged) {
       isPeeking = false;
+      if (!settings.smartVisibility) {
+        smartCurrentOpacity = settings.teacherOpacity / 100;
+      }
+    }
+    if (smartVisChanged) {
+      resetSmartVisibility();
     }
     if (enabledChanged) {
       applyEnabledState();
@@ -301,6 +385,12 @@
         panX,
         panY,
         isPeeking,
+        smartVisibilityState: {
+          teacherVisible: smartVisState.teacherVisible,
+          reason: smartVisState.reason,
+          unseenRatio: Number(smartVisState.unseenRatio.toFixed(3)),
+          effectiveOpacity: Number(smartCurrentOpacity.toFixed(3)),
+        },
       });
       return true;
     }
@@ -1011,9 +1101,7 @@
     const effectiveOpacity =
       opts.teacherOpacity !== undefined
         ? opts.teacherOpacity
-        : isPeeking
-          ? 1.0
-          : settings.teacherOpacity / 100;
+        : getEffectiveTeacherOpacity();
     const effectiveZoom = opts.zoom !== undefined ? opts.zoom : zoomLevel;
     const effectivePanX = opts.panX !== undefined ? opts.panX : panX;
     const effectivePanY = opts.panY !== undefined ? opts.panY : panY;
@@ -1282,6 +1370,7 @@
     lastSegRoundTripMs = 0;
     currentSegIntervalMs = 40;
     prevSceneData = null;
+    resetSmartVisibility();
 
     destroyWebGLResources();
 
@@ -1370,6 +1459,7 @@
       hasMask = true;
       noMaskSinceTime = 0;
 
+      updateSmartVisibilityFromVideo(latestRawMask, latestMaskW, latestMaskH);
       uploadPackedMask(latestRawMask, latestMaskW, latestMaskH);
       runCleanUpdatePass(pendingSegTex);
       runInpaintPass();
@@ -1666,6 +1756,7 @@
       updateZoomClasses();
       noMaskSinceTime = performance.now();
       lastSegSendTime = 0;
+      resetSmartVisibility();
 
       setStatus(segReady ? "ACTIVE" : "LOADING", segReady ? "Running (WebGL2)" : "Loading AI model...");
       showToast(
@@ -1803,6 +1894,7 @@
       boardInitialized = false;
       forceResetNextFrame = true;
       prevSceneData = null;
+      resetSmartVisibility();
     }
 
     // Cap internal clean-board texture at 1920x1080 for crispness + speed
@@ -1857,6 +1949,7 @@
       boardInitialized = false;
       forceResetNextFrame = true;
       prevSceneData = null;
+      resetSmartVisibility();
     }
 
     // Send frame-paired bitmap + pendingSegTex snapshot to AI segmenter

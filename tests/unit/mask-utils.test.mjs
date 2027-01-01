@@ -308,3 +308,89 @@ test("smoothMaskTemporal applies fast attack on large jumps and gentle release o
   // Large jump 10 -> 220 (>= snapDelta 90): snaps to 220
   assert.equal(out[2], 220);
 });
+
+test("smartVisibility shows teacher while board behind them is unseen and hides once seen", () => {
+  const gw = 24;
+  const gh = 16;
+  const state = maskUtils.createSmartVisibilityState(gw, gh);
+  const luma = new Uint8Array(gw * gh).fill(240);
+
+  // Frame 1: Teacher stands on left (x in [2..8], y in [2..14])
+  const maskLeft = new Uint8Array(gw * gh);
+  for (let y = 2; y < 14; y++) {
+    for (let x = 2; x < 8; x++) {
+      maskLeft[y * gw + x] = 220;
+    }
+  }
+  maskUtils.updateSmartVisibilityState(state, maskLeft, gw, gh, luma, gw, gh, 100);
+  assert.equal(state.teacherVisible, true);
+  assert.equal(state.reason, "board_occluded");
+
+  // Frame 2: Teacher moves to right (x in [14..20], y in [2..14]), which was already seen in Frame 1
+  const maskRight = new Uint8Array(gw * gh);
+  for (let y = 2; y < 14; y++) {
+    for (let x = 14; x < 20; x++) {
+      maskRight[y * gw + x] = 220;
+    }
+  }
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, luma, gw, gh, 200);
+  // Motion triggers brief explaining/moving window
+  assert.equal(state.teacherVisible, true);
+  assert.equal(state.reason, "writing_or_explaining");
+
+  // Frame 3: Teacher stays still on right side past settleMs (200 + 700 = 900)
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, luma, gw, gh, 900);
+  assert.equal(state.teacherVisible, false);
+  assert.equal(state.reason, "board_visible");
+});
+
+test("smartVisibility re-appears on writing/explaining and disappears after moving/settling, and resets on slide cut", () => {
+  const gw = 24;
+  const gh = 16;
+  const state = maskUtils.createSmartVisibilityState(gw, gh);
+  const luma = new Uint8Array(gw * gh).fill(240);
+
+  // Teacher on right side after right side was already seen
+  const emptyMask = new Uint8Array(gw * gh);
+  maskUtils.updateSmartVisibilityState(state, emptyMask, gw, gh, luma, gw, gh, 100);
+  assert.equal(state.teacherVisible, false);
+
+  const maskRight = new Uint8Array(gw * gh);
+  for (let y = 2; y < 14; y++) {
+    for (let x = 14; x < 20; x++) {
+      maskRight[y * gw + x] = 220;
+    }
+  }
+  // Teacher enters already-seen area and settles
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, luma, gw, gh, 200);
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, luma, gw, gh, 900);
+  assert.equal(state.teacherVisible, false);
+
+  // Teacher writes dark marker strokes on the left board (luma drops 240 -> 30)
+  const lumaWritten = new Uint8Array(luma);
+  for (let x = 4; x < 12; x++) {
+    lumaWritten[6 * gw + x] = 30;
+  }
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, lumaWritten, gw, gh, 1000);
+  assert.equal(state.teacherVisible, true);
+  assert.equal(state.reason, "writing_or_explaining");
+
+  // Teacher stops writing and new content settles into reference luma + settleMs
+  for (let t = 1200; t <= 2800; t += 200) {
+    maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, lumaWritten, gw, gh, t);
+  }
+  assert.equal(state.teacherVisible, false);
+  assert.equal(state.reason, "board_visible");
+
+  // Slide change resets boardSeen -> teacher standing in front of new slide is shown
+  maskUtils.resetSmartVisibilityState(state);
+  maskUtils.updateSmartVisibilityState(state, maskRight, gw, gh, lumaWritten, gw, gh, 2900);
+  assert.equal(state.teacherVisible, true);
+  assert.equal(state.reason, "board_occluded");
+
+  // Slide change with no teacher -> all content visible -> hidden
+  maskUtils.resetSmartVisibilityState(state);
+  maskUtils.updateSmartVisibilityState(state, emptyMask, gw, gh, lumaWritten, gw, gh, 3000);
+  assert.equal(state.teacherVisible, false);
+  assert.equal(state.reason, "board_visible");
+});

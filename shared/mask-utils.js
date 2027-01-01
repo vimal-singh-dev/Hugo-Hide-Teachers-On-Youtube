@@ -402,6 +402,169 @@
     };
   }
 
+  function createSmartVisibilityState(gridW = 96, gridH = 54) {
+    const w = Math.max(1, Math.floor(gridW));
+    const h = Math.max(1, Math.floor(gridH));
+    const len = w * h;
+    return {
+      gridW: w,
+      gridH: h,
+      boardSeen: new Uint8Array(len),
+      boardRefLuma: new Uint8Array(len),
+      prevMaskGrid: new Uint8Array(len),
+      hasPrevMask: false,
+      lastActivityMs: 0,
+      teacherVisible: true,
+      reason: "board_occluded",
+      unseenRatio: 1,
+      writingPixels: 0,
+      motionRatio: 0,
+    };
+  }
+
+  function resetSmartVisibilityState(state) {
+    if (!state) return;
+    state.boardSeen.fill(0);
+    state.boardRefLuma.fill(0);
+    state.prevMaskGrid.fill(0);
+    state.hasPrevMask = false;
+    state.lastActivityMs = 0;
+    state.teacherVisible = true;
+    state.reason = "board_occluded";
+    state.unseenRatio = 1;
+    state.writingPixels = 0;
+    state.motionRatio = 0;
+  }
+
+  /**
+   * Evaluate whether the teacher should be shown or hidden based on:
+   * 1. Whether the board/slide behind the teacher has been completely observed (boardSeen).
+   * 2. Whether new writing is appearing on the board or the teacher is gesturing/explaining.
+   * Zero per-frame allocations.
+   */
+  function updateSmartVisibilityState(
+    state,
+    rawMask,
+    maskW,
+    maskH,
+    lumaFrame,
+    frameW,
+    frameH,
+    nowMs = 0,
+    opts = {}
+  ) {
+    if (!state || !rawMask || maskW <= 0 || maskH <= 0) {
+      return state;
+    }
+
+    const gridW = state.gridW;
+    const gridH = state.gridH;
+    const gridLen = gridW * gridH;
+    const hasLuma = Boolean(lumaFrame && frameW > 0 && frameH > 0);
+
+    const teacherThresh = Number.isFinite(opts.teacherThresh) ? opts.teacherThresh : 64;
+    const bgThresh = Number.isFinite(opts.bgThresh) ? opts.bgThresh : 30;
+    const unseenRatioThresh = Number.isFinite(opts.unseenRatioThresh) ? opts.unseenRatioThresh : 0.02;
+    const writeLumaThresh = Number.isFinite(opts.writeLumaThresh) ? opts.writeLumaThresh : 24;
+    const minWritingPixels = Number.isFinite(opts.minWritingPixels)
+      ? opts.minWritingPixels
+      : Math.max(5, Math.round(gridLen * 0.0012));
+    const motionDeltaThresh = Number.isFinite(opts.motionDeltaThresh) ? opts.motionDeltaThresh : 96;
+    const minMotionPixels = Number.isFinite(opts.minMotionPixels)
+      ? opts.minMotionPixels
+      : Math.max(8, Math.round(gridLen * 0.0018));
+    const motionRatioThresh = Number.isFinite(opts.motionRatioThresh) ? opts.motionRatioThresh : 0.06;
+    const settleMs = Number.isFinite(opts.settleMs) ? opts.settleMs : 600;
+
+    const boardSeen = state.boardSeen;
+    const boardRefLuma = state.boardRefLuma;
+    const prevMaskGrid = state.prevMaskGrid;
+    const hasPrevMask = state.hasPrevMask;
+
+    let teacherPixels = 0;
+    let unseenTeacherPixels = 0;
+    let writingPixels = 0;
+    let motionPixels = 0;
+
+    for (let gy = 0; gy < gridH; gy++) {
+      const my = ((gy * maskH) / gridH) | 0;
+      const mRow = my * maskW;
+      const ly = hasLuma ? ((gy * frameH) / gridH) | 0 : 0;
+      const lRow = ly * frameW;
+      const gRow = gy * gridW;
+
+      for (let gx = 0; gx < gridW; gx++) {
+        const gIdx = gRow + gx;
+        const mx = ((gx * maskW) / gridW) | 0;
+        const m = rawMask[mRow + mx];
+
+        if (hasPrevMask) {
+          const md = m - prevMaskGrid[gIdx];
+          if (md >= motionDeltaThresh || md <= -motionDeltaThresh) {
+            motionPixels++;
+          }
+        }
+        prevMaskGrid[gIdx] = m;
+
+        if (m < bgThresh) {
+          const luma = hasLuma ? lumaFrame[lRow + (((gx * frameW) / gridW) | 0)] : 0;
+          if (boardSeen[gIdx] === 0) {
+            boardSeen[gIdx] = 1;
+            if (hasLuma) {
+              boardRefLuma[gIdx] = luma;
+            }
+          } else if (hasLuma) {
+            const ref = boardRefLuma[gIdx];
+            const diff = luma > ref ? luma - ref : ref - luma;
+            if (diff >= writeLumaThresh) {
+              writingPixels++;
+            }
+            // Smoothly absorb new board content into reference luma
+            boardRefLuma[gIdx] = Math.round(ref * 0.65 + luma * 0.35);
+          }
+        } else if (m >= teacherThresh) {
+          teacherPixels++;
+          if (boardSeen[gIdx] === 0) {
+            unseenTeacherPixels++;
+          }
+        }
+      }
+    }
+
+    state.hasPrevMask = true;
+
+    const unseenRatio = teacherPixels > 0 ? unseenTeacherPixels / teacherPixels : 0;
+    const motionRatio = teacherPixels > 0 ? motionPixels / Math.max(24, teacherPixels) : 0;
+    const isOccluded = teacherPixels > 0 && unseenRatio > unseenRatioThresh;
+    const isWriting = writingPixels >= minWritingPixels;
+    const isExplaining =
+      teacherPixels > 0 && motionPixels >= minMotionPixels && motionRatio > motionRatioThresh;
+
+    if (isWriting || isExplaining) {
+      state.lastActivityMs = nowMs;
+    }
+
+    const activityActive =
+      state.lastActivityMs > 0 && nowMs - state.lastActivityMs < settleMs;
+
+    state.unseenRatio = unseenRatio;
+    state.writingPixels = writingPixels;
+    state.motionRatio = motionRatio;
+
+    if (isOccluded) {
+      state.teacherVisible = true;
+      state.reason = "board_occluded";
+    } else if (activityActive && (teacherPixels > 0 || isWriting)) {
+      state.teacherVisible = true;
+      state.reason = "writing_or_explaining";
+    } else {
+      state.teacherVisible = false;
+      state.reason = "board_visible";
+    }
+
+    return state;
+  }
+
   return {
     computeDilateRadius,
     dilateMaskSeparable,
@@ -409,5 +572,8 @@
     despeckleMask,
     smoothMaskTemporal,
     packMaskRgb,
+    createSmartVisibilityState,
+    resetSmartVisibilityState,
+    updateSmartVisibilityState,
   };
 });
