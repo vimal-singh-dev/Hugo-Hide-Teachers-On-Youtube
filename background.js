@@ -15,10 +15,14 @@
   }
 
   function isAllowedSender(sender) {
-    if (!sender || sender.id !== chrome.runtime.id) return false;
-    const url = sender.url || "";
-    const extOrigin = chrome.runtime.getURL("");
-    return url.startsWith("https://www.youtube.com/") || url.startsWith(extOrigin);
+    if (!sender || sender.id !== chrome.runtime.id || !sender.url) return false;
+    try {
+      const senderOrigin = new URL(sender.url).origin;
+      const extOrigin = new URL(chrome.runtime.getURL("")).origin;
+      return senderOrigin === "https://www.youtube.com" || senderOrigin === extOrigin;
+    } catch {
+      return false;
+    }
   }
 
   async function fetchWithTimeout(url, options) {
@@ -144,12 +148,19 @@
         const apiKey = (stored.aiApiKey || "").trim();
         activeKey = apiKey;
 
-        if (!apiKey) {
+        if (!apiKey || /[\r\n\x00-\x1f]/.test(apiKey)) {
           sendResponse({
             ok: false,
-            needsKey: true,
-            error: "No API key configured. Add a Gemini or OpenAI key in Hugo's Timeline tab.",
+            needsKey: !apiKey,
+            error: !apiKey
+              ? "No API key configured. Add a Gemini or OpenAI key in Hugo's Timeline tab."
+              : "Invalid API key format.",
           });
+          return;
+        }
+
+        if (provider !== "gemini" && provider !== "openai") {
+          sendResponse({ ok: false, error: "Unsupported AI provider." });
           return;
         }
 

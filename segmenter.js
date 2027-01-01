@@ -149,7 +149,7 @@ window.addEventListener("pagehide", disposeSegmenter);
 initSegmenter().catch(() => {});
 
 window.addEventListener("message", async (event) => {
-  if (event.origin !== ALLOWED_ORIGIN) return;
+  if (event.origin !== ALLOWED_ORIGIN || event.source !== window.parent) return;
   const data = event.data;
   if (!data || typeof data.type !== "string") return;
 
@@ -161,7 +161,12 @@ window.addEventListener("message", async (event) => {
   if (data.type !== "SEGMENT_FRAME") return;
 
   const { id, bitmap } = data;
-  if (!bitmap) return;
+  if (typeof id !== "number" || !Number.isFinite(id) || !(bitmap instanceof ImageBitmap)) {
+    try {
+      bitmap?.close?.();
+    } catch (_) {}
+    return;
+  }
 
   try {
     const seg = await initSegmenter();

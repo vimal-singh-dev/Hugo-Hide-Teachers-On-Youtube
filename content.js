@@ -373,8 +373,8 @@
   });
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (!msg || !msg.type) return;
-    if (sender?.id && sender.id !== chrome.runtime.id) return;
+    if (!msg || typeof msg.type !== "string") return;
+    if (!sender || sender.id !== chrome.runtime.id) return;
     if (msg.type === "GET_STATUS") {
       sendResponse({
         status: statusState,
@@ -1244,6 +1244,9 @@
   }
 
   function downloadDataUrl(dataUrl, filename) {
+    if (typeof dataUrl !== "string" || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) {
+      return;
+    }
     try {
       const parts = dataUrl.split(",");
       const bin = atob(parts[1]);
@@ -1388,7 +1391,7 @@
 
   window.addEventListener("message", (event) => {
     if (event.origin !== EXTENSION_ORIGIN) return;
-    if (!segIframe || (event.source && event.source !== segIframe.contentWindow)) return;
+    if (!segIframe || event.source !== segIframe.contentWindow) return;
     const data = event.data;
     if (!data || !data.type) return;
 

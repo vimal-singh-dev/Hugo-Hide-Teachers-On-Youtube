@@ -66,7 +66,9 @@
   const aiProviderSelect = document.getElementById("aiProviderSelect");
   const aiApiKeyInput = document.getElementById("aiApiKeyInput");
   const saveAiKeyBtn = document.getElementById("saveAiKeyBtn");
+  const clearAiKeyBtn = document.getElementById("clearAiKeyBtn");
   const timelineFeedback = document.getElementById("timelineFeedback");
+  const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 
   let currentZoom = 1.0;
   let currentIsPeeking = false;
@@ -196,8 +198,11 @@
   }
 
   function dataUrlToBlob(dataUrl) {
+    if (typeof dataUrl !== "string" || !SAFE_IMAGE_DATA_URL_RE.test(dataUrl)) {
+      throw new Error("Invalid image payload.");
+    }
     const parts = dataUrl.split(",");
-    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mimeMatch = parts[0].match(/^data:(image\/(?:png|jpeg|webp));base64$/);
     const mime = mimeMatch ? mimeMatch[1] : "image/png";
     const bin = atob(parts[1]);
     const bytes = new Uint8Array(bin.length);
@@ -259,7 +264,7 @@
     const entry = vid ? notesStore[vid] : null;
     const items = entry && Array.isArray(entry.items) ? entry.items : [];
 
-    notesList.innerHTML = "";
+    notesList.replaceChildren();
     notesEmpty.style.display = items.length === 0 ? "block" : "none";
 
     for (const item of items) {
@@ -329,14 +334,14 @@
 
   function renderTimelineGrid(entries) {
     if (!timelineGrid || !timelineEmpty) return;
-    timelineGrid.innerHTML = "";
+    timelineGrid.replaceChildren();
     if (!Array.isArray(entries) || entries.length === 0) {
       timelineEmpty.hidden = false;
       return;
     }
     timelineEmpty.hidden = true;
     for (const item of entries) {
-      if (typeof item.dataUrl !== "string" || !item.dataUrl.startsWith("data:image/")) {
+      if (typeof item.dataUrl !== "string" || !SAFE_IMAGE_DATA_URL_RE.test(item.dataUrl)) {
         continue;
       }
       const btn = document.createElement("button");
@@ -565,6 +570,10 @@
   if (saveAiKeyBtn) {
     saveAiKeyBtn.addEventListener("click", () => {
       const entered = (aiApiKeyInput?.value || "").trim();
+      if (entered && /[\r\n\x00-\x1f]/.test(entered)) {
+        setFeedback(timelineFeedback, "Invalid characters in API key.", "err");
+        return;
+      }
       const patch = { aiProvider: aiProviderSelect?.value || "gemini" };
       if (entered) {
         patch.aiApiKey = entered;
@@ -575,6 +584,17 @@
         aiApiKeyInput.placeholder = "Key saved (paste new key to replace)";
       }
       setFeedback(timelineFeedback, entered ? "AI Tutor key saved locally" : "AI provider updated", "ok");
+    });
+  }
+
+  if (clearAiKeyBtn) {
+    clearAiKeyBtn.addEventListener("click", () => {
+      savePartial({ aiApiKey: "" });
+      if (aiApiKeyInput) {
+        aiApiKeyInput.value = "";
+        aiApiKeyInput.placeholder = "Paste API key (stored locally)";
+      }
+      setFeedback(timelineFeedback, "Stored AI Tutor key cleared", "ok");
     });
   }
 

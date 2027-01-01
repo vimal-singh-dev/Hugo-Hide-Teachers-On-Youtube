@@ -22,6 +22,7 @@ Hugo helps students see the whiteboard, chalkboard, or presentation slides clear
 
 ### Key Features
 
+- **Smart Teacher Visibility:** Automatically keeps the lecturer visible while the board/slide behind them is unseen or while they are actively writing/explaining, then smoothly hides them once all content is visible.
 - **Full Hide & Ghost Mode (`0%–100%`):** Completely hide the lecturer (`0%`) with zero-artifact edge & cast-shadow suppression, or switch to translucent Ghost (`20%`) / Faint (`45%`) presets.
 - **Temporal Clean-Board Reconstruction + Stationary Inpainting:** Remembers uncovered whiteboard content as the presenter moves and cleanly fills occluded regions even before the presenter steps aside.
 - **Clean Board Snapshot (`Alt+S`):** Save or copy a full-resolution PNG of the unobstructed board at any moment—even while Ghost mode or Zoom is active.
@@ -41,6 +42,6 @@ Hugo helps students see the whiteboard, chalkboard, or presentation slides clear
 
 ## Permission Justifications (for CWS Review)
 
-- **`storage`:** Saves user preferences (`teacherOpacity`, `maskExpansion`, `boardUpdateSpeed`, `autoSceneReset`) and user-created per-video timestamped lecture notes/bookmarks locally in `chrome.storage.local`.
+- **`storage`:** Saves user preferences (`teacherOpacity`, `maskExpansion`, `boardUpdateSpeed`, `autoSceneReset`, `smartVisibility`, `autoPaceEnabled`, `autoPaceFastRate`), per-video timestamped lecture notes/bookmarks, local board-timeline thumbnails, and optional user-supplied AI Tutor API keys locally in `chrome.storage.local`.
 - **Host permission (`https://www.youtube.com/*`):** Required to attach the WebGL2 board-reveal canvas, player toolbar buttons, and keyboard shortcuts to YouTube lecture video players.
 - **Remote code:** None. All JavaScript, WebAssembly (`lib/mediapipe/wasm/*`), and TFLite model (`lib/models/selfie_segmenter.tflite`) files are bundled directly inside the extension package.
